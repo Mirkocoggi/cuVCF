@@ -15,9 +15,16 @@
 #include <condition_variable>
 #include <queue>
 
+// Defaults; each can be overridden at compile time, e.g. -DCHUNK_SIZE=50000
+#ifndef CHUNK_SIZE
 #define CHUNK_SIZE   10000
+#endif
+#ifndef BLOCK_SIZE
 #define BLOCK_SIZE   128
+#endif
+#ifndef NUM_BLOCKS
 #define NUM_BLOCKS   1024
+#endif
 
 // Vectors backed by pinned (page-locked) host memory: every one of these is
 // used as a cudaMemcpy source in uploadToDevice(), so pinning them is what
