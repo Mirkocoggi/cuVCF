@@ -65,9 +65,23 @@ struct HostBuffers {
     PinnedCharVec alt_string_buffer;  ///< Temporary flat host buffer for INFO-ALT strings.
     PinnedUintVec alt_string_offsets; ///< Temporary offsets for INFO-ALT strings.
 
-    // DF3
-    PinnedCharVec sample_buffer;      ///< Pre-calculated patient data buffer
-    PinnedUintVec sample_offsets;     ///< Offsets for patient strings
+    // DF3 and DF4 columns of the chunk's sample cells (cell k = r * num_samples + s), see DeviceSampleColumns
+    PinnedCharVec gt_buf;             ///< DF3 GT code of each cell
+    PinnedIntVec  d3_int_buf;         ///< DF3 integer columns, field by field
+    PinnedHalfVec d3_float_buf;       ///< DF3 float columns, field by field
+    PinnedCharVec d3_string_buf;      ///< DF3 strings, '\0'-terminated
+    PinnedUintVec d3_string_offsets;  ///< Offset of each DF3 string, field by field
+    PinnedUintVec d4_cell_start;      ///< First gathered DF4 row of each cell
+    PinnedUintVec d4_cell_count;      ///< Number of DF4 rows of each cell
+    std::vector<unsigned int> d4_rows; ///< DF4 rows of the chunk, gathered cell by cell
+    int           df4_count = 0;      ///< d4_rows.size()
+    PinnedIntVec  d4_int_buf;         ///< DF4 integer columns of the gathered rows, field by field
+    PinnedHalfVec d4_float_buf;       ///< DF4 float columns of the gathered rows, field by field
+    PinnedCharVec d4_string_buf;      ///< DF4 strings, '\0'-terminated
+    PinnedUintVec d4_string_offsets;  ///< Offset of each DF4 string, field by field
+    PinnedCharVec d4_gt_buf;          ///< DF4 GT code of each gathered row
+    std::vector<size_t> sample_bound; ///< Upper bound of the sample part of each line ('\t' and cell text)
+
     PinnedUintVec line_start;         ///< Where each output line starts in d_output: prefix sum of the per-line upper bounds, chunk_size + 1 entries
 
     // DF1 fixed-size columns of the selected variants, gathered: a selection need not be contiguous
@@ -228,7 +242,10 @@ private:
     size_t cap_df2_var_id[2] = {0, 0}, cap_alt_data[2] = {0, 0}, cap_alt_offsets[2] = {0, 0};
     size_t cap_alt_int[2] = {0, 0}, cap_alt_float[2] = {0, 0}, cap_alt_string_data[2] = {0, 0}, cap_alt_string_offsets[2] = {0, 0};
     size_t cap_compacted[2] = {0, 0};
-    size_t cap_temp_storage[2] = {0, 0}, cap_output[2] = {0, 0}, cap_sample_data[2] = {0, 0};
+    size_t cap_temp_storage[2] = {0, 0}, cap_output[2] = {0, 0};
+    size_t cap_d3_string_data[2] = {0, 0};
+    size_t cap_d4_int[2] = {0, 0}, cap_d4_float[2] = {0, 0}, cap_d4_gt[2] = {0, 0};
+    size_t cap_d4_string_data[2] = {0, 0}, cap_d4_string_offsets[2] = {0, 0};
     unsigned char* d_temp_storage[2] = {nullptr, nullptr}; ///< Persistent scratch storage for cub::DeviceScan, grown on demand.
 
     // Explicit CUDA streams (created in run(), destroyed at teardown). Chunk i
@@ -347,27 +364,21 @@ private:
     void buildSampleNames(const sample_columns_df& df3);
 
     /**
-     * @brief Pre-processes and flattens complex, multi-allelic sample data into a contiguous character buffer using OpenMP.
-     * 
-     * @param df1 Core variants DataFrame.
-     * @param df2 Alternative alleles DataFrame.
+     * @brief Gathers the DF3 and DF4 columns of the chunk's sample cells for the kernel, which builds
+     * the cell text, and computes an upper bound of the sample part of each line (sample_bound).
+     *
+     * DF3 is dense (the cells of DF1 row i are i * num_samples .. + num_samples - 1). DF4 is sorted by
+     * var_id: the rows of each selected variant are found with a forward cursor and grouped by sample.
+     *
+     * @param df1 Core variants DataFrame (var_number of the selected rows).
      * @param df3 Sample core DataFrame.
      * @param df4 Intersected sample-allele DataFrame.
-     * @param chunk_size Number of variants in the current block.
-     * @param rows DF1 rows of the chunk, sorted: rows[0 .. chunk_size).
-     * @param df2_start First DF2 row that can belong to the chunk.
-     * @param buffer Output vector that will hold the flattened character data.
-     * @param offsets Output vector that will hold the prefix-summed offsets for the character buffer.
+     * @param buffers The chunk's HostBuffers: rows and chunk_size are read, the sample buffers are filled.
      */
-    void buildSampleStrings(const var_columns_df& df1,
-                            const alt_columns_df& df2,
-                            const sample_columns_df& df3,
-                            const alt_format_df& df4,
-                            int chunk_size,
-                            const unsigned int* rows,
-                            int df2_start,
-                            PinnedCharVec& buffer,
-                            PinnedUintVec& offsets);
+    void prepareSampleColumns(const var_columns_df& df1,
+                              const sample_columns_df& df3,
+                              const alt_format_df& df4,
+                              HostBuffers& buffers);
 };
 
 #endif
