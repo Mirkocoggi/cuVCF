@@ -535,9 +535,11 @@ void vcf_parsed::get_and_parse_header(ifstream *file){
                 FORMAT.numGT = (number == "A" || is_fixed_number(number)) ? number[0] : '1';
                 hasDetSamples = true;
             }else{
+                // AD has one value per allele, REF included: Number=R in the spec, often '.' in older files
+                const string num = (id == "AD") ? "R" : number;
                 FORMAT.ID.push_back(id);
-                FORMAT.Number.push_back(number);
-                if(number == "A"){
+                FORMAT.Number.push_back(num);
+                if(num == "A"){
                     FORMAT.alt_values++;
                 }else{
                     hasDetSamples = true;
@@ -619,8 +621,50 @@ void vcf_parsed::create_sample_vectors(int num_threads){
     if(numIter == 0 && !FORMAT.hasGT) return;
 
     for(int i = 0; i < numIter; i++){
-        // Number=R, G and . are not supported yet: skip the field instead of throwing in
-        // std::stoi (R, G) or prompting on stdin (.). The line parser then ignores it.
+        if(strcmp(&FORMAT.Number[i][0], "R") == 0){
+            // Number=R: the REF value in a DF3 column (like Number=1: the kernel parses it, the host for
+            // strings), the ALT values in a DF4 column (like Number=A, on the host), both named FORMAT.ID[i]
+            if(!strcmp(&FORMAT.Type[i][0], "String")){
+                samp_string_tmp.name = FORMAT.ID[i];
+                samp_columns.samp_string.push_back(samp_string_tmp);
+                samp_columns.samp_string.back().i_string.resize((num_lines)*samp_columns.numSample, "\0");
+                samp_columns.samp_string.back().numb = 1;
+                FORMAT.strings++;
+                samp_alt_string_tmp.name = FORMAT.ID[i];
+                alt_sample.samp_string.push_back(samp_alt_string_tmp);
+                alt_sample.samp_string.back().numb = -1;
+                FORMAT.strings_alt++;
+                info_map[FORMAT.ID[i]] = STRING_FORMAT_R;
+                var_columns.format_map1[FORMAT.ID[i]] = STRING_FORMAT_R;
+            }else if(!strcmp(&FORMAT.Type[i][0], "Integer")){
+                samp_int_tmp.name = FORMAT.ID[i];
+                samp_columns.samp_int.push_back(samp_int_tmp);
+                samp_columns.samp_int.back().i_int.resize((num_lines)*samp_columns.numSample, 0);
+                samp_columns.samp_int.back().numb = 1;
+                FORMAT.ints++;
+                samp_alt_int_tmp.name = FORMAT.ID[i];
+                alt_sample.samp_int.push_back(samp_alt_int_tmp);
+                alt_sample.samp_int.back().numb = -1;
+                FORMAT.ints_alt++;
+                info_map[FORMAT.ID[i]] = INT_FORMAT_R;
+                var_columns.format_map1[FORMAT.ID[i]] = INT_FORMAT_R;
+            }else if(!strcmp(&FORMAT.Type[i][0], "Float")){
+                samp_float_tmp.name = FORMAT.ID[i];
+                samp_columns.samp_float.push_back(samp_float_tmp);
+                samp_columns.samp_float.back().i_float.resize((num_lines)*samp_columns.numSample, 0);
+                samp_columns.samp_float.back().numb = 1;
+                FORMAT.floats++;
+                samp_alt_float_tmp.name = FORMAT.ID[i];
+                alt_sample.samp_float.push_back(samp_alt_float_tmp);
+                alt_sample.samp_float.back().numb = -1;
+                FORMAT.floats_alt++;
+                info_map[FORMAT.ID[i]] = FLOAT_FORMAT_R;
+                var_columns.format_map1[FORMAT.ID[i]] = FLOAT_FORMAT_R;
+            }
+            continue;
+        }
+        // Number=G and . are not supported yet: skip the field instead of throwing in
+        // std::stoi (G) or prompting on stdin (.). The line parser then ignores it.
         if(strcmp(&FORMAT.Number[i][0], "A") != 0 && !is_fixed_number(FORMAT.Number[i])) continue;
         if(strcmp(&FORMAT.Number[i][0], "A") != 0){
             // Without Alternatives
@@ -787,6 +831,40 @@ void vcf_parsed::create_info_vectors(int num_threads){
             if(strcmp(&INFO.Type[i][0], "Flag")==0){ // not handled yet
                 INFO.flags_alt++;
                 info_map[INFO.ID[i]] = 7;
+            }
+        }else if(strcmp(&INFO.Number[i][0], "R") == 0){
+            // Number=R: the REF value in a DF1 column (like Number=1: the kernel parses it, the host for
+            // strings), the ALT values in a DF2 column (like Number=A, on the host), both named INFO.ID[i]
+            if(strcmp(&INFO.Type[i][0], "Integer")==0){
+                INFO.ints++;
+                info_int_tmp.name = INFO.ID[i];
+                info_int_tmp.i_int.assign(num_lines, 0);
+                var_columns.in_int.push_back(info_int_tmp);
+                INFO.ints_alt++;
+                alt_int_tmp.name = INFO.ID[i];
+                alt_columns.alt_int.push_back(alt_int_tmp);
+                info_map[INFO.ID[i]] = INT_R;
+                var_columns.info_map1[INFO.ID[i]] = INT_R;
+            }else if(strcmp(&INFO.Type[i][0], "Float")==0){
+                INFO.floats++;
+                info_float_tmp.name = INFO.ID[i];
+                info_float_tmp.i_float.assign(num_lines, 0);
+                var_columns.in_float.push_back(info_float_tmp);
+                INFO.floats_alt++;
+                alt_float_tmp.name = INFO.ID[i];
+                alt_columns.alt_float.push_back(alt_float_tmp);
+                info_map[INFO.ID[i]] = FLOAT_R;
+                var_columns.info_map1[INFO.ID[i]] = FLOAT_R;
+            }else if(strcmp(&INFO.Type[i][0], "String")==0){
+                INFO.strings++;
+                info_string_tmp.name = INFO.ID[i];
+                info_string_tmp.i_string.assign(num_lines, "\0");
+                var_columns.in_string.push_back(info_string_tmp);
+                INFO.strings_alt++;
+                alt_string_tmp.name = INFO.ID[i];
+                alt_columns.alt_string.push_back(alt_string_tmp);
+                info_map[INFO.ID[i]] = STRING_R;
+                var_columns.info_map1[INFO.ID[i]] = STRING_R;
             }
         }else if((strcmp(&INFO.Number[i][0], "1") == 0)||(strcmp(&INFO.Number[i][0], "0") == 0)){
             // Without Alternatives and number = 1 or a flag
@@ -1417,14 +1495,19 @@ void vcf_parsed::build_host_lookup(){
         return -1;
     };
     for(const auto& kv : var_columns.info_map1){
-        int el = -1;
+        int el = -1, el1 = -1;
         switch(kv.second){
             case STRING:     el = index_of(var_columns.in_string, kv.first); break;
             case INT_ALT:    el = index_of(alt_columns.alt_int, kv.first); break;
             case FLOAT_ALT:  el = index_of(alt_columns.alt_float, kv.first); break;
             case STRING_ALT: el = index_of(alt_columns.alt_string, kv.first); break;
+            // Number=R: the host stores the ALT values (DF2), and the REF value of a String (DF1)
+            case INT_R:      el = index_of(alt_columns.alt_int, kv.first); break;
+            case FLOAT_R:    el = index_of(alt_columns.alt_float, kv.first); break;
+            case STRING_R:   el = index_of(alt_columns.alt_string, kv.first);
+                             el1 = index_of(var_columns.in_string, kv.first); break;
         }
-        host_info.emplace(kv.first, host_key{kv.second, el});
+        host_info.emplace(kv.first, host_key{kv.second, el, el1});
     }
 }
 
@@ -1461,6 +1544,18 @@ format_plan vcf_parsed::make_format_plan(const char* b, const char* e){
             }else if(code == FLOAT_FORMAT_ALT){
                 step.el = index_of(alt_sample.samp_float, true);
                 if(step.el >= 0) step.kind = format_step::FLT_ALT;
+            }else if(code == INT_FORMAT_R){
+                // Number=R: the kernel parses the REF value (DF3), the host the ALT values (DF4)
+                step.el = index_of(alt_sample.samp_int, true);
+                if(step.el >= 0) step.kind = format_step::INT_R;
+            }else if(code == FLOAT_FORMAT_R){
+                step.el = index_of(alt_sample.samp_float, true);
+                if(step.el >= 0) step.kind = format_step::FLT_R;
+            }else if(code == STRING_FORMAT_R){
+                // Strings are all on the host: REF value to DF3, ALT values to DF4
+                step.el = index_of(alt_sample.samp_string, true);
+                step.el3 = index_of(samp_columns.samp_string, true);
+                if(step.el >= 0) step.kind = format_step::STR_R;
             }
         }
         plan.steps.push_back(step);
@@ -1538,6 +1633,32 @@ const char* vcf_parsed::parse_record_head(const char* p, const char* e, long i, 
                 for(; y < local_alt; y++){
                     if(it->second.code == INT_ALT) tmp_alt->alt_int[el].i_int[base + y] = MISSING_INT;
                     else if(it->second.code == FLOAT_ALT) tmp_alt->alt_float[el].i_float[base + y] = missing_half();
+                    else tmp_alt->alt_string[el].i_string[base + y] = "";
+                }
+                break;
+            }
+            case INT_R:
+            case FLOAT_R:
+            case STRING_R: {
+                // Number=R: the first value is the REF one (DF1: parsed by the kernel, here only for a
+                // String), the others one per ALT (DF2); a missing value gives MISSING_INT / NaN / ""
+                const int code = it->second.code;
+                int y = 0;
+                for_each_token(vb, te, ',', [&](const char* vtb, const char* vte, int k){
+                    if(k == 0){
+                        if(code == STRING_R && it->second.el1 >= 0) var_columns.in_string[it->second.el1].i_string[i].assign(vtb, vte - vtb);
+                        return;
+                    }
+                    const int a = k - 1;
+                    if(a >= local_alt) return;
+                    if(code == INT_R) tmp_alt->alt_int[el].i_int[base + a] = parse_int_token(vtb, vte);
+                    else if(code == FLOAT_R) tmp_alt->alt_float[el].i_float[base + a] = host_half(parse_float_token(vtb, vte));
+                    else tmp_alt->alt_string[el].i_string[base + a].assign(vtb, vte - vtb);
+                    y = a + 1;
+                });
+                for(; y < local_alt; y++){
+                    if(code == INT_R) tmp_alt->alt_int[el].i_int[base + y] = MISSING_INT;
+                    else if(code == FLOAT_R) tmp_alt->alt_float[el].i_float[base + y] = missing_half();
                     else tmp_alt->alt_string[el].i_string[base + y] = "";
                 }
                 break;
@@ -1631,6 +1752,30 @@ void vcf_parsed::get_vcf_line_in_var_columns_format(char *line, long start, long
                         for(int k = got; k < step.numb; k++) sample->samp_string[step.el + k].i_string[cell] = "";
                     }
                     break;
+                case format_step::INT_R:
+                case format_step::FLT_R:
+                case format_step::STR_R: {
+                    // Number=R: the first value is the REF one (DF3: the kernel, here only for a String),
+                    // the others one DF4 row per ALT ('.' is a single token: no ALT value)
+                    const int base = samp_base;
+                    const int n_alt_values = count_tokens(tb, te, ',') - 1;
+                    if(n_alt_values > 0) ensure_alt_format_capacity(tmp_alt_format, base + n_alt_values);
+                    for_each_token(tb, te, ',', [&](const char* vb, const char* ve, int k){
+                        if(k == 0){
+                            if(step.kind == format_step::STR_R && step.el3 >= 0) sample->samp_string[step.el3].i_string[cell].assign(vb, ve - vb);
+                            return;
+                        }
+                        const int row = base + k - 1;
+                        tmp_alt_format->var_id[row] = static_cast<unsigned int>(i); // var_number is still being copied back from the device
+                        tmp_alt_format->samp_id[row] = samp;
+                        tmp_alt_format->alt_id[row] = (char)(k - 1);
+                        if(step.kind == format_step::INT_R) tmp_alt_format->samp_int[step.el].i_int[row] = parse_int_token(vb, ve);
+                        else if(step.kind == format_step::FLT_R) tmp_alt_format->samp_float[step.el].i_float[row] = host_half(parse_float_token(vb, ve));
+                        else tmp_alt_format->samp_string[step.el].i_string[row].assign(vb, ve - vb);
+                    });
+                    if(n_alt_values > 0) samp_rows = std::max(samp_rows, n_alt_values);
+                    break;
+                }
                 default: {
                     // Number=A (and GT Number=A): one DF4 row per value
                     const int base = samp_base;

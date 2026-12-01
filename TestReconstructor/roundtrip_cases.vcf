@@ -11,6 +11,9 @@
 ##INFO=<ID=AF1,Number=A,Type=Float,Description="ID ending with a digit, Number=A">
 ##INFO=<ID=CSQT,Number=1,Type=String,Description="String field">
 ##INFO=<ID=DB,Number=0,Type=Flag,Description="Flag field">
+##INFO=<ID=RD,Number=R,Type=Integer,Description="Per-allele integer, REF included">
+##INFO=<ID=RQ,Number=R,Type=Float,Description="Per-allele float, REF included">
+##INFO=<ID=RS,Number=R,Type=String,Description="Per-allele string, REF included">
 ##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">
 ##FORMAT=<ID=GQ,Number=1,Type=Integer,Description="Genotype quality">
 ##FORMAT=<ID=DP,Number=1,Type=Integer,Description="Depth, same ID as an INFO field">
@@ -20,6 +23,9 @@
 ##FORMAT=<ID=XS,Number=1,Type=String,Description="String field">
 ##FORMAT=<ID=YA,Number=A,Type=Integer,Description="Per-ALT integer">
 ##FORMAT=<ID=YB,Number=A,Type=Float,Description="Per-ALT float, together with YA">
+##FORMAT=<ID=AD,Number=R,Type=Integer,Description="Allelic depths, REF included">
+##FORMAT=<ID=FR,Number=R,Type=Float,Description="Per-allele float, REF included">
+##FORMAT=<ID=SR,Number=R,Type=String,Description="Per-allele string, REF included">
 #CHROM	POS	ID	REF	ALT	QUAL	FILTER	INFO	FORMAT	S1	S2
 chr1	100	rs1	A	G	50	PASS	DP=20;SL=-1;RF=-0.5;MQ0=3;AC=1;AF=0.25;AF1=0.125;CSQT=abc;DB	GT:GQ:DP:PS1:AB:XF:XS	0/1:30:12:7:1,2,3:0.5,1.5:abc	1|1:40:8:9:4,5,6:2.5,3.5:def
 chr1	200	.	A	G	10	q10	DP=5;AC=1;AF=0.5	GT:GQ:DP:PS1:AB:XF:XS	./.:.:12:.:7,8,9:.,1.5:xyz	0/0:.:.:.:.:.:.
@@ -28,3 +34,6 @@ chr2	400	.	G	A	99	PASS	DP=0	GT:GQ	0/1:0	0/0
 chr2	500	.	T	C	1	PASS	.	GT:GQ:DP:PS1:AB:XF:XS	0/1:1:2:3:1,1,1:1,1:z	./.
 chr2	600	.	A	C,G	30	PASS	AC=1,1	GT:YA:YB	1/2:3,4:0.5,1.5	0/1:5,.:.,2.5
 chr2	700	.	C	T	30	PASS	AC=1	GT:YA:YB	0/1:7:0.25	./.
+chr2	800	.	A	C	30	PASS	AC=1;RD=10,5;RQ=0.5,0.25;RS=a,b	GT:AD:FR:SR	0/1:3,4:0.5,0.75:x,y	1/1:0,9:.:.
+chr2	900	.	A	C,G	30	PASS	AC=1,1;RD=1,.,3;RQ=.,0.5,.	GT:AD:YA:YB	1/2:1,2,3:4,5:0.5,1.5	0/1:6,7,.:8,.:.
+chr2	1000	.	G	T	30	PASS	AC=1;RS=.,c	GT:AD:YA:SR	0/1:5,6:2:.,z	./.:.:.:.

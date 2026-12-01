@@ -188,6 +188,15 @@ void VCFReconstructorGPU::freeConstants(){
     safe_cuda_free(d_df3[0].string_groups);     d_df3[1].string_groups    = nullptr;
     safe_cuda_free(d_df3[0].alt_int_groups);    d_df3[1].alt_int_groups   = nullptr;
     safe_cuda_free(d_df3[0].alt_float_groups);  d_df3[1].alt_float_groups = nullptr;
+    safe_cuda_free(d_df3[0].alt_int_ref);       d_df3[1].alt_int_ref      = nullptr;
+    safe_cuda_free(d_df3[0].alt_float_ref);     d_df3[1].alt_float_ref    = nullptr;
+    safe_cuda_free(d_df3[0].alt_string_ref);    d_df3[1].alt_string_ref   = nullptr;
+    safe_cuda_free(d_df1[0].int_is_r);          d_df1[1].int_is_r         = nullptr;
+    safe_cuda_free(d_df1[0].float_is_r);        d_df1[1].float_is_r       = nullptr;
+    safe_cuda_free(d_df1[0].string_is_r);       d_df1[1].string_is_r      = nullptr;
+    safe_cuda_free(d_df2[0].alt_int_ref);       d_df2[1].alt_int_ref      = nullptr;
+    safe_cuda_free(d_df2[0].alt_float_ref);     d_df2[1].alt_float_ref    = nullptr;
+    safe_cuda_free(d_df2[0].alt_string_ref);    d_df2[1].alt_string_ref   = nullptr;
     safe_cuda_free(d_maps.chrom_strings);
     safe_cuda_free(d_maps.chrom_offsets);
     safe_cuda_free(d_maps.filter_strings);
@@ -464,7 +473,7 @@ __global__ void compactKernel(
  * the values of a field by ','; a missing value is '.', and a field whose values are all missing is a
  * single '.'. Finally the missing fields at the end of the cell are removed (VCF spec): "./.:.:."
  * becomes "./.". The DF4 fields of a cell without DF4 rows are a single '.', so they are always removed
- * by that last step.
+ * by that last step. A Number=R field is a DF4 field that starts with the REF value of its DF3 column.
  *
  * @return Number of characters written (no terminator).
  */
@@ -537,10 +546,18 @@ __device__ int write_sample_cell(char* dst, const DeviceSampleColumns& d, int r,
     const unsigned int k0 = (d.num_alt_int_groups + d.num_alt_float_groups + d.num_alt_string > 0) ? d.cell_start[cell] : 0;
     const unsigned int k1 = (d.num_alt_int_groups + d.num_alt_float_groups + d.num_alt_string > 0) ? k0 + d.cell_count[cell] : 0;
 
+    // A Number=R field starts with the REF value from its DF3 column
     for (int g = 0; g < d.num_alt_int_groups; g++){
         if (!first_field) *w++ = ':';
         first_field = false;
         bool any = false;
+        const int rc = d.alt_int_ref[g];
+        if (rc >= 0){
+            int v = d.int_vals[rc * cells + cell];
+            if (v == MISSING_INT) *w++ = '.';
+            else w += device_itoa(v, w);
+            any = true;
+        }
         for (unsigned int k = k0; k < k1; k++){
             for (int c = d.alt_int_groups[2 * g]; c < d.alt_int_groups[2 * g + 1]; c++){
                 if (any) *w++ = ',';
@@ -557,6 +574,13 @@ __device__ int write_sample_cell(char* dst, const DeviceSampleColumns& d, int r,
         if (!first_field) *w++ = ':';
         first_field = false;
         bool any = false;
+        const int rc = d.alt_float_ref[g];
+        if (rc >= 0){
+            float v = __half2float(d.float_vals[rc * cells + cell]);
+            if (isnan(v)) *w++ = '.';
+            else w += device_ftoa(v, w);
+            any = true;
+        }
         for (unsigned int k = k0; k < k1; k++){
             for (int c = d.alt_float_groups[2 * g]; c < d.alt_float_groups[2 * g + 1]; c++){
                 if (any) *w++ = ',';
@@ -573,6 +597,13 @@ __device__ int write_sample_cell(char* dst, const DeviceSampleColumns& d, int r,
         if (!first_field) *w++ = ':';
         first_field = false;
         bool any = false;
+        const int rc = d.alt_string_ref[c];
+        if (rc >= 0){
+            const char* sv = d.string_data + d.string_offsets[rc * cells + cell];
+            if (sv[0] == '\0') *w++ = '.';
+            else w += device_strcpy(w, sv);
+            any = true;
+        }
         for (unsigned int k = k0; k < k1; k++){
             if (any) *w++ = ',';
             const char* sv = d.alt_string_data + d.alt_string_offsets[(size_t)c * d.df4_rows + k];
@@ -683,6 +714,7 @@ __global__ void reconstructKernel(
 
         // Append variant-level Integer fields
         for (int f = 0; f < df1.num_int_fields; f++){
+            if (df1.int_is_r[f]) continue;   // REF part of a Number=R field: written with its DF2 column
             int v = df1.in_int[f * chunk_size + i];
             if (v != MISSING_INT && !(f == df1.tsa_field && v == -1)){  //-1: unknown TSA
                 if(!first_info){
@@ -700,6 +732,7 @@ __global__ void reconstructKernel(
 
         // Append variant-level Float fields
         for (int f = 0; f < df1.num_float_fields; f++){
+            if (df1.float_is_r[f]) continue;
             if (!isnan(__half2float(df1.in_float[f * chunk_size + i]))){
                 if(!first_info){
                     line[pos++] = ';';
@@ -713,6 +746,7 @@ __global__ void reconstructKernel(
 
         // --- Append variant-level String fields ---
         for (int f = 0; f < df1.num_string_fields; f++){
+            if (df1.string_is_r[f]) continue;
             int flat_idx = f * chunk_size + i;
             unsigned int offset = df1.in_string_offsets[flat_idx];
             const char* str_val = df1.in_string_data + offset;
@@ -729,9 +763,11 @@ __global__ void reconstructKernel(
         }
 
         // Append allele-specific Integer fields from DF2 (comma-separated if multi-allelic)
+        // A Number=R field starts with the REF value from its DF1 column
         for (int f = 0; f < df2.num_alt_int_fields; f++){
+            const int rc = df2.alt_int_ref[f];
             // Validate if the group contains any actual data
-            bool any_valid = false;
+            bool any_valid = rc >= 0 && df1.in_int[rc * chunk_size + i] != MISSING_INT;
             for (int j = alt_begin; j < alt_end; j++){
                 if (df2.alt_int[f * df2.num_entries + j] != MISSING_INT){
                     any_valid = true;
@@ -747,6 +783,12 @@ __global__ void reconstructKernel(
             line[pos++] = '=';
 
             bool first_val = true;
+            if (rc >= 0){
+                int v = df1.in_int[rc * chunk_size + i];
+                if (v == MISSING_INT) line[pos++] = '.';
+                else pos += device_itoa(v, line + pos);
+                first_val = false;
+            }
             for (int j = alt_begin; j < alt_end; j++){
                 if (!first_val) line[pos++] = ',';
                 first_val = false;
@@ -761,7 +803,8 @@ __global__ void reconstructKernel(
 
         // Append allele-specific Float fields from DF2
         for (int f = 0; f < df2.num_alt_float_fields; f++){
-            bool any_valid = false;
+            const int rc = df2.alt_float_ref[f];
+            bool any_valid = rc >= 0 && !isnan(__half2float(df1.in_float[rc * chunk_size + i]));
             for (int j = alt_begin; j < alt_end; j++){
                 if (!isnan(__half2float(df2.alt_float[f * df2.num_entries + j]))){
                     any_valid = true;
@@ -777,6 +820,12 @@ __global__ void reconstructKernel(
             line[pos++] = '=';
 
             bool first_val = true;
+            if (rc >= 0){
+                float v = __half2float(df1.in_float[rc * chunk_size + i]);
+                if (isnan(v)) line[pos++] = '.';
+                else pos += device_ftoa(v, line + pos);
+                first_val = false;
+            }
             for (int j = alt_begin; j < alt_end; j++){
                 if (!first_val) line[pos++] = ',';
                 first_val = false;
@@ -791,7 +840,10 @@ __global__ void reconstructKernel(
 
         // --- Append allele-specific String fields from DF2 ---
         for (int f = 0; f < df2.num_alt_string_fields; f++){
-            bool any_valid = false;
+            const int rc = df2.alt_string_ref[f];
+            const char* ref_val = rc >= 0 ? df1.in_string_data + df1.in_string_offsets[rc * chunk_size + i] : nullptr;
+            const bool ref_present = ref_val && ref_val[0] != '\0' && !(ref_val[0] == '.' && ref_val[1] == '\0');
+            bool any_valid = ref_present;
             
             // First pass: check if there is at least one valid data point in the multi-allelic group
             for (int j = alt_begin; j < alt_end; j++){
@@ -811,6 +863,11 @@ __global__ void reconstructKernel(
             line[pos++] = '=';
 
             bool first_val = true;
+            if (rc >= 0){
+                if (ref_present) pos += device_strcpy(line + pos, ref_val);
+                else line[pos++] = '.';
+                first_val = false;
+            }
             for (int j = alt_begin; j < alt_end; j++){
                 if (!first_val) line[pos++] = ',';
                 first_val = false;
@@ -961,6 +1018,24 @@ TimingResult VCFReconstructorGPU::run(const var_columns_df& df1,
         }
     } guard{this};
 
+    // Number=R fields: the REF column (DF1 / DF3) has the same name as the ALT column (DF2 / DF4).
+    // For each ALT column: the index of its REF column, -1 if not Number=R; for each REF column: 1 if R.
+    auto pair_r = [](const auto& ref_cols, const auto& alt_cols, std::vector<int>& alt_to_ref, std::vector<uint8_t>& ref_is_r) {
+        alt_to_ref.assign(alt_cols.size(), -1);
+        ref_is_r.assign(ref_cols.size(), 0);
+        for (size_t a = 0; a < alt_cols.size(); a++)
+            for (size_t r = 0; r < ref_cols.size(); r++)
+                if (ref_cols[r].name == alt_cols[a].name) { alt_to_ref[a] = (int)r; ref_is_r[r] = 1; break; }
+    };
+    std::vector<int> r_info_int, r_info_float, r_info_string, r_fmt_int, r_fmt_float, r_fmt_string;
+    std::vector<uint8_t> df1_int_r, df1_float_r, df1_string_r, df3_int_r, df3_float_r, df3_string_r;
+    pair_r(df1.in_int,      df2.alt_int,     r_info_int,    df1_int_r);
+    pair_r(df1.in_float,    df2.alt_float,   r_info_float,  df1_float_r);
+    pair_r(df1.in_string,   df2.alt_string,  r_info_string, df1_string_r);
+    pair_r(df3.samp_int,    df4.samp_int,    r_fmt_int,     df3_int_r);
+    pair_r(df3.samp_float,  df4.samp_float,  r_fmt_float,   df3_float_r);
+    pair_r(df3.samp_string, df4.samp_string, r_fmt_string,  df3_string_r);
+
     // Construct the FORMAT string
     gt_in_df3 = !df3.sample_GT.empty();
     gt_in_df4 = !gt_in_df3 && !df4.sample_GT.GT.empty();
@@ -974,6 +1049,7 @@ TimingResult VCFReconstructorGPU::run(const var_columns_df& df1,
         // E.g., if we see AD0, AD1, we only append "AD" to the format string once
         std::string prev_base = "";
         for (size_t i = 0; i < df3.samp_int.size(); i++) {
+            if (df3_int_r[i]) continue;   // Number=R: written with its DF4 column
             std::string base = formatBase(df3.samp_int[i].name, format_numbers);
             if (base != prev_base) {
                 if (!format_str.empty()) format_str += ":";
@@ -985,6 +1061,7 @@ TimingResult VCFReconstructorGPU::run(const var_columns_df& df1,
         // Group DF3 float fields
         prev_base = "";
         for (size_t i = 0; i < df3.samp_float.size(); i++) {
+            if (df3_float_r[i]) continue;   // Number=R: written with its DF4 column
             std::string base = formatBase(df3.samp_float[i].name, format_numbers);
             if (base != prev_base) {
                 if (!format_str.empty()) format_str += ":";
@@ -995,6 +1072,7 @@ TimingResult VCFReconstructorGPU::run(const var_columns_df& df1,
 
         // Group DF3 string fields (a String with Number=3 is split into X0, X1, X2)
         for (const auto& g : df3_string_groups) {
+            if (df3_string_r[g.col_start]) continue;   // Number=R: written with its DF4 column
             if (!format_str.empty()) format_str += ":";
             format_str += formatBase(df3.samp_string[g.col_start].name, format_numbers);
         }
@@ -1052,11 +1130,25 @@ TimingResult VCFReconstructorGPU::run(const var_columns_df& df1,
             gpuErrchk(cudaMalloc((void**)&d_ptr, host.size() * sizeof(host[0])));
             gpuErrchk(cudaMemcpy(d_ptr, host.data(), host.size() * sizeof(host[0]), cudaMemcpyHostToDevice));
         };
-        auto flat = [](const std::vector<GroupInfo>& groups) {
+        // Groups as pairs [first, end); the REF columns of Number=R fields are left out (they are written
+        // with their DF4 field)
+        auto flat = [](const std::vector<GroupInfo>& groups, const std::vector<uint8_t>* skip = nullptr) {
             std::vector<int> pairs;
-            for (const auto& g : groups) { pairs.push_back((int)g.col_start); pairs.push_back((int)g.col_end); }
+            for (const auto& g : groups) {
+                if (skip && (*skip)[g.col_start]) continue;
+                pairs.push_back((int)g.col_start); pairs.push_back((int)g.col_end);
+            }
             return pairs;
         };
+        // DF3 column with the REF value of each DF4 group (a Number=R field is a group of one column)
+        auto group_refs = [](const std::vector<GroupInfo>& groups, const std::vector<int>& col_ref) {
+            std::vector<int> refs;
+            for (const auto& g : groups) refs.push_back(g.col_end - g.col_start == 1 ? col_ref[g.col_start] : -1);
+            return refs;
+        };
+        const std::vector<int> int_groups_buf    = flat(df3_int_groups, &df3_int_r);
+        const std::vector<int> float_groups_buf  = flat(df3_float_groups, &df3_float_r);
+        const std::vector<int> string_groups_buf = flat(df3_string_groups, &df3_string_r);
 
         // GT code (one byte) -> text, as getGTStringFromChar on the host
         std::vector<char> gt_strings_buf;
@@ -1079,18 +1171,21 @@ TimingResult VCFReconstructorGPU::run(const var_columns_df& df1,
         c.num_alt_int    = df4.samp_int.size();
         c.num_alt_float  = df4.samp_float.size();
         c.num_alt_string = df4.samp_string.size();
-        c.num_int_groups       = df3_int_groups.size();
-        c.num_float_groups     = df3_float_groups.size();
-        c.num_string_groups    = df3_string_groups.size();
+        c.num_int_groups       = int_groups_buf.size() / 2;
+        c.num_float_groups     = float_groups_buf.size() / 2;
+        c.num_string_groups    = string_groups_buf.size() / 2;
         c.num_alt_int_groups   = df4_int_groups.size();
         c.num_alt_float_groups = df4_float_groups.size();
         upload(c.gt_strings,       gt_strings_buf);
         upload(c.gt_offsets,       gt_offsets_buf);
-        upload(c.int_groups,       flat(df3_int_groups));
-        upload(c.float_groups,     flat(df3_float_groups));
-        upload(c.string_groups,    flat(df3_string_groups));
+        upload(c.int_groups,       int_groups_buf);
+        upload(c.float_groups,     float_groups_buf);
+        upload(c.string_groups,    string_groups_buf);
         upload(c.alt_int_groups,   flat(df4_int_groups));
         upload(c.alt_float_groups, flat(df4_float_groups));
+        upload(c.alt_int_ref,      group_refs(df4_int_groups, r_fmt_int));
+        upload(c.alt_float_ref,    group_refs(df4_float_groups, r_fmt_float));
+        upload(c.alt_string_ref,   r_fmt_string);
 
         for (int s = 1; s < 2; s++) {
             DeviceSampleColumns& d = d_df3[s];
@@ -1103,7 +1198,19 @@ TimingResult VCFReconstructorGPU::run(const var_columns_df& df1,
             d.num_alt_int_groups = c.num_alt_int_groups; d.num_alt_float_groups = c.num_alt_float_groups;
             d.int_groups = c.int_groups;   d.float_groups = c.float_groups;   d.string_groups = c.string_groups;
             d.alt_int_groups = c.alt_int_groups; d.alt_float_groups = c.alt_float_groups;
+            d.alt_int_ref = c.alt_int_ref; d.alt_float_ref = c.alt_float_ref; d.alt_string_ref = c.alt_string_ref;
         }
+
+        // INFO Number=R fields: DF1 flags and DF2 -> DF1 indices, uploaded into slot 0 and shared with slot 1
+        upload(d_df1[0].int_is_r,    df1_int_r);
+        upload(d_df1[0].float_is_r,  df1_float_r);
+        upload(d_df1[0].string_is_r, df1_string_r);
+        upload(d_df2[0].alt_int_ref,    r_info_int);
+        upload(d_df2[0].alt_float_ref,  r_info_float);
+        upload(d_df2[0].alt_string_ref, r_info_string);
+        d_df1[1].int_is_r = d_df1[0].int_is_r; d_df1[1].float_is_r = d_df1[0].float_is_r; d_df1[1].string_is_r = d_df1[0].string_is_r;
+        d_df2[1].alt_int_ref = d_df2[0].alt_int_ref; d_df2[1].alt_float_ref = d_df2[0].alt_float_ref;
+        d_df2[1].alt_string_ref = d_df2[0].alt_string_ref;
     }
 
     // ====== Dataset Constants (Allocated and copied once) ======

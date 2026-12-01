@@ -69,6 +69,19 @@ const int INT_FORMAT_ALT = 12;
 /// Constant representing an alternative formatted float type.
 const int FLOAT_FORMAT_ALT = 13;
 const int FLAG_FORMAT = 17; // was 11, which collided with STRING_FORMAT_ALT
+/// Number=R: one value per allele, REF included. The REF value is stored like a Number=1 field (DF1 for
+/// INFO, DF3 for FORMAT) and the ALT values like a Number=A field (DF2, DF4), in columns with the same name.
+const int INT_R = 18;
+const int FLOAT_R = 19;
+const int STRING_R = 20;
+const int INT_FORMAT_R = 21;
+const int FLOAT_FORMAT_R = 22;
+const int STRING_FORMAT_R = 23;
+
+/// True for the codes of FORMAT keys (INFO and FORMAT keys share the kernel's key table)
+inline __host__ __device__ bool is_format_code(int code){
+    return (code >= STRING_FORMAT && code <= FLAG_FORMAT) || code >= INT_FORMAT_R;
+}
 
 
 /**

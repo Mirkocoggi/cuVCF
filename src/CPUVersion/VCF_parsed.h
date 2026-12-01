@@ -265,9 +265,11 @@ public:
                     FORMAT.numGT = (number == "A" || is_fixed_number(number)) ? number[0] : '1';
                     hasDetSamples = true;
                 }else{
+                    // AD has one value per allele, REF included: Number=R in the spec, often '.' in older files
+                    const string num = (id == "AD") ? "R" : number;
                     FORMAT.ID.push_back(id);
-                    FORMAT.Number.push_back(number);
-                    if(number == "A"){
+                    FORMAT.Number.push_back(num);
+                    if(num == "A"){
                         FORMAT.alt_values++;
                     }else{
                         hasDetSamples = true;
@@ -380,8 +382,50 @@ public:
         }
 
         for(int i = 0; i < numIter; i++){
-            // Number=R, G and . are not supported yet: skip the field instead of throwing in
-            // std::stoi (R, G) or prompting on stdin (.). The line parser then ignores it.
+            if(strcmp(&FORMAT.Number[i][0], "R") == 0){
+                // Number=R: the REF value in a DF3 column (like Number=1), the ALT values in a DF4 column
+                // (like Number=A), both named FORMAT.ID[i]
+                if(!strcmp(&FORMAT.Type[i][0], "String")){
+                    samp_string_tmp.name = FORMAT.ID[i];
+                    samp_columns.samp_string.push_back(samp_string_tmp);
+                    samp_columns.samp_string.back().i_string.resize((num_lines-1)*samp_columns.numSample, "\0");
+                    samp_columns.samp_string.back().numb = 1;
+                    FORMAT.strings++;
+                    samp_alt_string_tmp.name = FORMAT.ID[i];
+                    alt_sample.samp_string.push_back(samp_alt_string_tmp);
+                    alt_sample.samp_string.back().numb = -1;
+                    FORMAT.strings_alt++;
+                    info_map[FORMAT.ID[i]] = STRING_FORMAT_R;
+                    var_columns.format_map1[FORMAT.ID[i]] = STRING_FORMAT_R;
+                }else if(!strcmp(&FORMAT.Type[i][0], "Integer")){
+                    samp_int_tmp.name = FORMAT.ID[i];
+                    samp_columns.samp_int.push_back(samp_int_tmp);
+                    samp_columns.samp_int.back().i_int.resize((num_lines-1)*samp_columns.numSample, MISSING_INT);
+                    samp_columns.samp_int.back().numb = 1;
+                    FORMAT.ints++;
+                    samp_alt_int_tmp.name = FORMAT.ID[i];
+                    alt_sample.samp_int.push_back(samp_alt_int_tmp);
+                    alt_sample.samp_int.back().numb = -1;
+                    FORMAT.ints_alt++;
+                    info_map[FORMAT.ID[i]] = INT_FORMAT_R;
+                    var_columns.format_map1[FORMAT.ID[i]] = INT_FORMAT_R;
+                }else if(!strcmp(&FORMAT.Type[i][0], "Float")){
+                    samp_float_tmp.name = FORMAT.ID[i];
+                    samp_columns.samp_float.push_back(samp_float_tmp);
+                    samp_columns.samp_float.back().i_float.resize((num_lines-1)*samp_columns.numSample, MISSING_FLOAT);
+                    samp_columns.samp_float.back().numb = 1;
+                    FORMAT.floats++;
+                    samp_alt_float_tmp.name = FORMAT.ID[i];
+                    alt_sample.samp_float.push_back(samp_alt_float_tmp);
+                    alt_sample.samp_float.back().numb = -1;
+                    FORMAT.floats_alt++;
+                    info_map[FORMAT.ID[i]] = FLOAT_FORMAT_R;
+                    var_columns.format_map1[FORMAT.ID[i]] = FLOAT_FORMAT_R;
+                }
+                continue;
+            }
+            // Number=G and . are not supported yet: skip the field instead of throwing in
+            // std::stoi (G) or prompting on stdin (.). The line parser then ignores it.
             if(strcmp(&FORMAT.Number[i][0], "A") != 0 && !is_fixed_number(FORMAT.Number[i])) continue;
             if(strcmp(&FORMAT.Number[i][0], "A") != 0){
                 // Without Alternatives
@@ -536,6 +580,40 @@ public:
                 if(strcmp(&INFO.Type[i][0], "Flag")==0){ 
                     INFO.flags_alt++;
                     info_map[INFO.ID[i]] = 7;
+                }
+            }else if(strcmp(&INFO.Number[i][0], "R") == 0){
+                // Number=R: the REF value in a DF1 column (like Number=1), the ALT values in a DF2 column
+                // (like Number=A), both named INFO.ID[i]
+                if(strcmp(&INFO.Type[i][0], "Integer")==0){
+                    INFO.ints++;
+                    info_int_tmp.name = INFO.ID[i];
+                    info_int_tmp.i_int.assign(num_lines-1, MISSING_INT);
+                    var_columns.in_int.push_back(info_int_tmp);
+                    INFO.ints_alt++;
+                    alt_int_tmp.name = INFO.ID[i];
+                    alt_columns.alt_int.push_back(alt_int_tmp);
+                    info_map[INFO.ID[i]] = INT_R;
+                    var_columns.info_map1[INFO.ID[i]] = INT_R;
+                }else if(strcmp(&INFO.Type[i][0], "Float")==0){
+                    INFO.floats++;
+                    info_float_tmp.name = INFO.ID[i];
+                    info_float_tmp.i_float.assign(num_lines-1, MISSING_FLOAT);
+                    var_columns.in_float.push_back(info_float_tmp);
+                    INFO.floats_alt++;
+                    alt_float_tmp.name = INFO.ID[i];
+                    alt_columns.alt_float.push_back(alt_float_tmp);
+                    info_map[INFO.ID[i]] = FLOAT_R;
+                    var_columns.info_map1[INFO.ID[i]] = FLOAT_R;
+                }else if(strcmp(&INFO.Type[i][0], "String")==0){
+                    INFO.strings++;
+                    info_string_tmp.name = INFO.ID[i];
+                    info_string_tmp.i_string.assign(num_lines-1, "\0");
+                    var_columns.in_string.push_back(info_string_tmp);
+                    INFO.strings_alt++;
+                    alt_string_tmp.name = INFO.ID[i];
+                    alt_columns.alt_string.push_back(alt_string_tmp);
+                    info_map[INFO.ID[i]] = STRING_R;
+                    var_columns.info_map1[INFO.ID[i]] = STRING_R;
                 }
             }else if((strcmp(&INFO.Number[i][0], "1") == 0)||(strcmp(&INFO.Number[i][0], "0") == 0)){
                 // Without Alternatives and number = 1 or a flag

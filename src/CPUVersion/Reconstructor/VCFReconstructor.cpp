@@ -173,6 +173,21 @@ void VCFReconstructor::run(const var_columns_df& df1,
     }
     has_gt = gt_in_df3 || gt_in_df4;
 
+    // Number=R fields: the REF column (DF1 / DF3) has the same name as the ALT column (DF2 / DF4)
+    auto pair_r = [](const auto& ref_cols, const auto& alt_cols, std::vector<int>& alt_to_ref, std::vector<char>& ref_is_r) {
+        alt_to_ref.assign(alt_cols.size(), -1);
+        ref_is_r.assign(ref_cols.size(), 0);
+        for (size_t a = 0; a < alt_cols.size(); a++)
+            for (size_t r = 0; r < ref_cols.size(); r++)
+                if (ref_cols[r].name == alt_cols[a].name) { alt_to_ref[a] = (int)r; ref_is_r[r] = 1; break; }
+    };
+    pair_r(df1.in_int,       df2.alt_int,    r_info_int,    df1_int_r);
+    pair_r(df1.in_float,     df2.alt_float,  r_info_float,  df1_float_r);
+    pair_r(df1.in_string,    df2.alt_string, r_info_string, df1_string_r);
+    pair_r(df3.samp_int,     df4.samp_int,    r_fmt_int,    df3_int_r);
+    pair_r(df3.samp_float,   df4.samp_float,  r_fmt_float,  df3_float_r);
+    pair_r(df3.samp_string,  df4.samp_string, r_fmt_string, df3_string_r);
+
     // 4. Pre-build the FORMAT string (e.g., "GT:AD:DP:GQ")
     // We only need to build this once because cuVCF enforces a uniform FORMAT across all variants  
     format_str = "";
@@ -183,6 +198,7 @@ void VCFReconstructor::run(const var_columns_df& df1,
         // E.g., if we see AD0, AD1, we only append "AD" to the format string once
         std::string prev_base = "";
         for (size_t i = 0; i < df3.samp_int.size(); i++) {
+            if (df3_int_r[i]) continue;   // Number=R: written with its DF4 column
             std::string base = formatBase(df3.samp_int[i].name, format_numbers);
             if (base != prev_base) {
                 if (!format_str.empty()) format_str += ":";
@@ -194,6 +210,7 @@ void VCFReconstructor::run(const var_columns_df& df1,
         // Group DF3 float fields
         prev_base = "";
         for (size_t i = 0; i < df3.samp_float.size(); i++) {
+            if (df3_float_r[i]) continue;   // Number=R: written with its DF4 column
             std::string base = formatBase(df3.samp_float[i].name, format_numbers);
             if (base != prev_base) {
                 if (!format_str.empty()) format_str += ":";
@@ -205,6 +222,7 @@ void VCFReconstructor::run(const var_columns_df& df1,
         // Group DF3 string fields (a String with Number=3 is split into X0, X1, X2)
         prev_base = "";
         for (size_t i = 0; i < df3.samp_string.size(); i++) {
+            if (df3_string_r[i]) continue;   // Number=R: written with its DF4 column
             std::string base = formatBase(df3.samp_string[i].name, format_numbers);
             if (base != prev_base) {
                 if (!format_str.empty()) format_str += ":";
@@ -372,6 +390,7 @@ std::string VCFReconstructor::formatVariant(int index,
 
     // 5b. Integers
     for (size_t col = 0; col < df1.in_int.size(); col++) {
+        if (df1_int_r[col]) continue;   // REF part of a Number=R field: written with its DF2 column
         int val = df1.in_int[col].i_int[index];
         if (val != MISSING_INT && !(df1.in_int[col].name == "TSA" && val == TSA_UNKNOWN)) {
             if (!first_info) ss << ";";
@@ -386,6 +405,7 @@ std::string VCFReconstructor::formatVariant(int index,
 
     // 5c. Floats
     for (size_t col = 0; col < df1.in_float.size(); col++) {
+        if (df1_float_r[col]) continue;
         float val = (float)df1.in_float[col].i_float[index];
         if (!std::isnan(val)) {
             if (!first_info) ss << ";";
@@ -396,6 +416,7 @@ std::string VCFReconstructor::formatVariant(int index,
 
     // 5d. Strings
     for (size_t col = 0; col < df1.in_string.size(); col++) {
+        if (df1_string_r[col]) continue;
         const std::string& val = df1.in_string[col].i_string[index];
         if (!val.empty() && val != "." && val != "\0") {
             if (!first_info) ss << ";";
@@ -406,12 +427,18 @@ std::string VCFReconstructor::formatVariant(int index,
 
     // 5e. Per-allele ints from DF2
     // Fetch integer data specific to each alternate allele. Join with commas.
+    // A Number=R field starts with the REF value from its DF1 column
     for (size_t col = 0; col < df2.alt_int.size(); col++) {
         std::string val_str = "";
         bool has_data = false;
+        if (r_info_int[col] >= 0) {
+            int v = df1.in_int[r_info_int[col]].i_int[index];
+            val_str = (v != MISSING_INT) ? std::to_string(v) : ".";
+            has_data = (v != MISSING_INT);
+        }
         for (size_t idx = 0; idx < alt_indices.size(); idx++) {
             int v = df2.alt_int[col].i_int[alt_indices[idx]];
-            if (idx > 0) val_str += ",";
+            if (idx > 0 || r_info_int[col] >= 0) val_str += ",";
             if (v != MISSING_INT) {
                 val_str += std::to_string(v);
                 has_data = true;
@@ -432,9 +459,14 @@ std::string VCFReconstructor::formatVariant(int index,
     for (size_t col = 0; col < df2.alt_float.size(); col++) {
         std::string val_str = "";
         bool has_data = false;
+        if (r_info_float[col] >= 0) {
+            float v = (float)df1.in_float[r_info_float[col]].i_float[index];
+            val_str = !std::isnan(v) ? std::to_string(v) : ".";
+            has_data = !std::isnan(v);
+        }
         for (size_t idx = 0; idx < alt_indices.size(); idx++) {
             float v = (float)df2.alt_float[col].i_float[alt_indices[idx]];
-            if (idx > 0) val_str += ",";
+            if (idx > 0 || r_info_float[col] >= 0) val_str += ",";
             if (!std::isnan(v)) {
                 val_str += std::to_string(v);
                 has_data = true;
@@ -454,9 +486,15 @@ std::string VCFReconstructor::formatVariant(int index,
     for (size_t col = 0; col < df2.alt_string.size(); col++) {
         std::string val_str = "";
         bool has_data = false;
+        if (r_info_string[col] >= 0) {
+            const std::string& v = df1.in_string[r_info_string[col]].i_string[index];
+            const bool present = !v.empty() && v != ".";
+            val_str = present ? v : ".";
+            has_data = present;
+        }
         for (size_t idx = 0; idx < alt_indices.size(); idx++) {
             const std::string& v = df2.alt_string[col].i_string[alt_indices[idx]];
-            if (idx > 0) val_str += ",";
+            if (idx > 0 || r_info_string[col] >= 0) val_str += ",";
             if (!v.empty() && v != "\0") {
                 val_str += v;
                 has_data = true;
@@ -527,6 +565,7 @@ std::string VCFReconstructor::formatVariant(int index,
             {
                 size_t col = 0;
                 while (col < df3.samp_int.size()) {
+                    if (df3_int_r[col]) { col++; continue; }   // Number=R: written with its DF4 column
                     std::string base = formatBase(df3.samp_int[col].name, format_numbers);
                     if (!sample_data.empty()) sample_data += ":";
 
@@ -554,6 +593,7 @@ std::string VCFReconstructor::formatVariant(int index,
             {
                 size_t col = 0;
                 while (col < df3.samp_float.size()) {
+                    if (df3_float_r[col]) { col++; continue; }
                     std::string base = formatBase(df3.samp_float[col].name, format_numbers);
                     if (!sample_data.empty()) sample_data += ":";
 
@@ -582,6 +622,7 @@ std::string VCFReconstructor::formatVariant(int index,
             {
                 size_t col = 0;
                 while (col < df3.samp_string.size()) {
+                    if (df3_string_r[col]) { col++; continue; }
                     if (!sample_data.empty()) sample_data += ":";
                     std::string base = formatBase(df3.samp_string[col].name, format_numbers);
                     std::string group_val = "";
@@ -599,14 +640,19 @@ std::string VCFReconstructor::formatVariant(int index,
             }
 
             // --- DF4 per-allele fields ---
-            // Extract sample-specific and allele-specific data
-            if (start_df4 != -1) {
+            // Extract sample-specific and allele-specific data. Written also when the variant has no DF4
+            // rows: a Number=R field still has its REF value, and missing fields at the end are removed below.
+            {
                 // DF4 ints (grouped)
                 {
                     size_t col = 0;
                     while (col < df4.samp_int.size()) {
                         std::string base = formatBase(df4.samp_int[col].name, format_numbers);
                         std::string field_val = "";
+                        if (r_fmt_int[col] >= 0) {   // Number=R: REF value first, from its DF3 column
+                            int v = df3.samp_int[r_fmt_int[col]].i_int[df3_idx];
+                            field_val = (v != MISSING_INT) ? std::to_string(v) : ".";
+                        }
 
                         // Identify the bounds of the current group (e.g., AD0, AD1)
                         size_t group_start = col;
@@ -637,6 +683,10 @@ std::string VCFReconstructor::formatVariant(int index,
                     while (col < df4.samp_float.size()) {
                         std::string base = formatBase(df4.samp_float[col].name, format_numbers);
                         std::string field_val = "";
+                        if (r_fmt_float[col] >= 0) {
+                            float v = (float)df3.samp_float[r_fmt_float[col]].i_float[df3_idx];
+                            field_val = !std::isnan(v) ? std::to_string(v) : ".";
+                        }
 
                         size_t group_start = col;
                         while (col < df4.samp_float.size() && formatBase(df4.samp_float[col].name, format_numbers) == base) {
@@ -661,6 +711,10 @@ std::string VCFReconstructor::formatVariant(int index,
                 // DF4 strings (no grouping)
                 for (size_t col = 0; col < df4.samp_string.size(); col++) {
                     std::string field_val = "";
+                    if (r_fmt_string[col] >= 0) {
+                        const std::string& v = df3.samp_string[r_fmt_string[col]].i_string[df3_idx];
+                        field_val = v.empty() ? "." : v;
+                    }
                     size_t k = static_cast<size_t>(start_df4);
                     while (k < df4.var_id.size() && df4.var_id[k] == current_var_id) {
                         if (df4.samp_id[k] == static_cast<unsigned short>(i)) {

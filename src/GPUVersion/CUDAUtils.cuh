@@ -231,7 +231,7 @@ __device__ int getValueFromKeyGT(const char* key) {
  */
 __device__ int getValueFromKeyMap1(const char* key, bool format) {
     for (int i = 0; i < NUM_KEYS_MAP1; ++i) {
-        if ((d_values_map1[i] >= STRING_FORMAT) == format &&
+        if (is_format_code(d_values_map1[i]) == format &&
             cuda_strncmp_custom(key, d_keys_map1[i], MAX_KEY_LENGTH_MAP1) == 0) {
             return d_values_map1[i];
         }

@@ -58,6 +58,11 @@ struct DeviceVarColumns {
     int num_string_fields = 0;          ///< Total number of INFO columns of type String.
     int tsa_field = -1;                 ///< Index of TSA among the integer INFO columns, -1 if absent
     int name_stride = 0;                ///< Bytes per name in the *_names tables: longest INFO key + 1
+
+    // Number=R fields: the DF1 column holds the REF value and is written with its DF2 column (dataset constants)
+    uint8_t* int_is_r    = nullptr;     ///< [num_int_fields] 1 if the column is the REF part of a Number=R field
+    uint8_t* float_is_r  = nullptr;     ///< [num_float_fields]
+    uint8_t* string_is_r = nullptr;     ///< [num_string_fields]
 };
 
 /**
@@ -87,6 +92,11 @@ struct DeviceAltColumns {
     int num_alt_float_fields = 0;       ///< Number of allele-specific float fields
     int num_alt_string_fields = 0;      ///< Number of allele-specific string fields.
     int name_stride = 0;                ///< Bytes per name in the alt_*_names tables: longest INFO key + 1
+
+    // Number=R fields: DF1 column with the REF value of each DF2 column, -1 if not Number=R (dataset constants)
+    int* alt_int_ref    = nullptr;      ///< [num_alt_int_fields]
+    int* alt_float_ref  = nullptr;      ///< [num_alt_float_fields]
+    int* alt_string_ref = nullptr;      ///< [num_alt_string_fields]
 };
 
 /**
@@ -134,6 +144,12 @@ struct DeviceSampleColumns {
     int  num_alt_int_groups = 0, num_alt_float_groups = 0;
     int* alt_int_groups   = nullptr;          ///< Pairs [first, end) of DF4 columns (dataset constant)
     int* alt_float_groups = nullptr;
+
+    // Number=R fields: DF3 column with the REF value of each DF4 group / string column, -1 if not Number=R
+    // (dataset constants). Those DF3 columns are left out of int_groups, float_groups and string_groups.
+    int* alt_int_ref    = nullptr;            ///< [num_alt_int_groups]
+    int* alt_float_ref  = nullptr;            ///< [num_alt_float_groups]
+    int* alt_string_ref = nullptr;            ///< [num_alt_string]
 };
 
 #endif

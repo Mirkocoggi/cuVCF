@@ -82,6 +82,13 @@ private:
     std::vector<std::string> ordered_samp_names;           ///< List of sample names, strictly ordered by their numerical IDs.
     std::map<std::string, std::string> format_numbers;     ///< Maps FORMAT field IDs to their Number attribute (e.g., "AD" -> "R").
 
+    // Number=R fields: a column with the REF value (DF1 for INFO, DF3 for FORMAT) and a column with the
+    // same name with the ALT values (DF2, DF4). They are written back as one field: REF value first.
+    std::vector<int>  r_info_int, r_info_float, r_info_string;    ///< For each DF2 column: its DF1 column, -1 if not Number=R
+    std::vector<char> df1_int_r, df1_float_r, df1_string_r;       ///< For each DF1 column: 1 if it is the REF part of a Number=R field
+    std::vector<int>  r_fmt_int, r_fmt_float, r_fmt_string;       ///< For each DF4 column: its DF3 column, -1 if not Number=R
+    std::vector<char> df3_int_r, df3_float_r, df3_string_r;       ///< For each DF3 column: 1 if it is the REF part of a Number=R field
+
     /**
      * @brief Holds the pre-computed start and end positions for a single thread's chunk.
      *

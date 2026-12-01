@@ -46,12 +46,14 @@
  */
 
 /// Host-side handling of one INFO key: its type code and host column (-1 when the host has nothing to do)
-struct host_key { int code; int el; };
+/// el: host column (DF1 string, or DF2 for Number=A and Number=R); el1: DF1 string column of a Number=R String
+struct host_key { int code; int el; int el1 = -1; };
 
 /// What the host does for one position of a FORMAT template
 struct format_step {
-    enum kind_t : unsigned char { NONE, GT_ALT, STR, STR_ALT, INT_ALT, FLT_ALT } kind = NONE;
+    enum kind_t : unsigned char { NONE, GT_ALT, STR, STR_ALT, INT_ALT, FLT_ALT, INT_R, FLT_R, STR_R } kind = NONE;
     int el = -1;   ///< host column (samp_string of DF3, or samp_* of DF4)
+    int el3 = -1;  ///< DF3 string column of a Number=R String (its REF value)
     int numb = 1;  ///< values per sample for STR
 };
 
