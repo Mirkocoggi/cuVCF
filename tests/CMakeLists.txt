@@ -13,7 +13,9 @@ add_test(NAME conversion_cpu COMMAND cuvcf_test_cpu)
 set_tests_properties(conversion_cpu PROPERTIES LABELS "cpu" TIMEOUT 60 ENVIRONMENT "OMP_NUM_THREADS=1;OMP_THREAD_LIMIT=2" RUN_SERIAL TRUE)
 
 if(CUVCF_WITH_CUDA)
-  add_executable(cuvcf_test_gpu conversion_gpu.cu ${GPU_SOURCES})
+  # GPU_SOURCES holds paths relative to the repository root, CMake would resolve them from tests/
+  list(TRANSFORM GPU_SOURCES PREPEND ${PROJECT_SOURCE_DIR}/ OUTPUT_VARIABLE TEST_GPU_SOURCES)
+  add_executable(cuvcf_test_gpu conversion_gpu.cu ${TEST_GPU_SOURCES})
   target_compile_definitions(cuvcf_test_gpu PRIVATE CUVCF_TEST_GPU)
   target_include_directories(cuvcf_test_gpu PRIVATE ${PROJECT_SOURCE_DIR}/src)
   target_compile_options(cuvcf_test_gpu PRIVATE ${GPU_FLAGS})
