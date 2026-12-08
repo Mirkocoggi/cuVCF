@@ -5,40 +5,52 @@ inline std::vector<Fixture> fixtures() {
     std::vector<Fixture> out;
     out.push_back({"core/multiallelic", header() + row(), base()});
     for (const auto& type : {std::string("Integer"), std::string("Float"), std::string("String")}) {
-        for (const auto& count : {std::string("1"), std::string("A")}) {
-            auto f = base(); const bool alt = count == "A";
+        for (const auto& count : {std::string("1"), std::string("A"), std::string("R")}) {
+            // Number=R: the REF value goes to DF1 like Number=1, the ALT values to DF2 like Number=A.
+            auto f = base(); const bool alt = count == "A", ref = count == "R";
             std::string value;
             if (type == "Integer") {
-                value = alt ? "0,-7" : "-7";
-                if (alt) ints(f.d2.alt_int,"X",{0,-7}); else ints(f.d1.in_int,"X",{-7});
+                value = alt ? "0,-7" : ref ? "5,0,-7" : "-7";
+                if (alt) ints(f.d2.alt_int,"X",{0,-7});
+                else if (ref) { ints(f.d1.in_int,"X",{5}); ints(f.d2.alt_int,"X",{0,-7}); }
+                else ints(f.d1.in_int,"X",{-7});
             } else if (type == "Float") {
-                value = alt ? "0.25,-0.5" : "0.25";
-                if (alt) floats(f.d2.alt_float,"X",{0.25f,-0.5f}); else floats(f.d1.in_float,"X",{0.25f});
+                value = alt ? "0.25,-0.5" : ref ? "0.125,0.25,-0.5" : "0.25";
+                if (alt) floats(f.d2.alt_float,"X",{0.25f,-0.5f});
+                else if (ref) { floats(f.d1.in_float,"X",{0.125f}); floats(f.d2.alt_float,"X",{0.25f,-0.5f}); }
+                else floats(f.d1.in_float,"X",{0.25f});
             } else {
-                value = alt ? "alpha,beta" : "alpha";
-                if (alt) strings(f.d2.alt_string,"X",{"alpha","beta"}); else strings(f.d1.in_string,"X",{"alpha"});
+                value = alt ? "alpha,beta" : ref ? "ref,alpha,beta" : "alpha";
+                if (alt) strings(f.d2.alt_string,"X",{"alpha","beta"});
+                else if (ref) { strings(f.d1.in_string,"X",{"ref"}); strings(f.d2.alt_string,"X",{"alpha","beta"}); }
+                else strings(f.d1.in_string,"X",{"alpha"});
             }
             out.push_back({"info/"+type+"/"+count,header(declaration("INFO","X",count,type))+row("X="+value),f});
         }
-        for (const auto& count : {std::string("1"),std::string("3"),std::string("A")}) {
+        for (const auto& count : {std::string("1"),std::string("3"),std::string("A"),std::string("R")}) {
             for (bool prefix : {false,true}) {
-                auto f = base({"Z"}); const bool alt = count == "A", fixed = count == "3";
+                // Number=R: the REF value goes to DF3 like Number=1, the ALT values to DF4 like Number=A.
+                auto f = base({"Z"}); const bool alt = count == "A", fixed = count == "3", ref = count == "R";
                 if(alt) { alleles(f); if(!prefix) { f.d3.var_id.clear(); f.d3.samp_id.clear(); } }
+                if(ref) alleles(f);
                 std::string value;
                 if(type == "Integer") {
-                    value = alt ? "7,9" : fixed ? "7,9,11" : "7";
+                    value = alt ? "7,9" : fixed ? "7,9,11" : ref ? "3,7,9" : "7";
                     if(alt) ints(f.d4.samp_int,"X",{7,9});
                     else if(fixed) { ints(f.d3.samp_int,"X0",{7}); ints(f.d3.samp_int,"X1",{9}); ints(f.d3.samp_int,"X2",{11}); }
+                    else if(ref) { ints(f.d3.samp_int,"X",{3}); ints(f.d4.samp_int,"X",{7,9}); }
                     else ints(f.d3.samp_int,"X",{7});
                 } else if(type == "Float") {
-                    value = alt ? "0.25,0.5" : fixed ? "0.25,0.5,0.75" : "0.25";
+                    value = alt ? "0.25,0.5" : fixed ? "0.25,0.5,0.75" : ref ? "0.125,0.25,0.5" : "0.25";
                     if(alt) floats(f.d4.samp_float,"X",{0.25f,0.5f});
                     else if(fixed) { floats(f.d3.samp_float,"X0",{0.25f}); floats(f.d3.samp_float,"X1",{0.5f}); floats(f.d3.samp_float,"X2",{0.75f}); }
+                    else if(ref) { floats(f.d3.samp_float,"X",{0.125f}); floats(f.d4.samp_float,"X",{0.25f,0.5f}); }
                     else floats(f.d3.samp_float,"X",{0.25f});
                 } else {
-                    value = alt ? "a,b" : fixed ? "a,b,c" : "a";
+                    value = alt ? "a,b" : fixed ? "a,b,c" : ref ? "r,a,b" : "a";
                     if(alt) strings(f.d4.samp_string,"X",{"a","b"});
                     else if(fixed) { strings(f.d3.samp_string,"X0",{"a"}); strings(f.d3.samp_string,"X1",{"b"}); strings(f.d3.samp_string,"X2",{"c"}); }
+                    else if(ref) { strings(f.d3.samp_string,"X",{"r"}); strings(f.d4.samp_string,"X",{"a","b"}); }
                     else strings(f.d3.samp_string,"X",{"a"});
                 }
                 for(auto& c:f.d3.samp_int) c.numb=fixed?3:1;
@@ -101,9 +113,9 @@ inline std::vector<Fixture> fixtures() {
         auto f=base(); ints(f.d1.in_int,"TSA",{tsa.second});
         out.push_back({"special/TSA_"+tsa.first,header(declaration("INFO","TSA","1","String"))+row("TSA="+tsa.first),f});
     }
-    for(const auto& n:{std::string("R"),std::string("G"),std::string(".")}) {
+    for(const auto& n:{std::string("G"),std::string(".")}) {
         auto f=base({"Z"}); ints(f.d1.in_int,"DP",{12}); ints(f.d3.samp_int,"Y",{9}); f.d3.samp_int[0].numb=1;
-        std::string vals=n=="R"?"1,2,3":n=="G"?"1,2,3,4,5,6":"1,2";
+        std::string vals=n=="G"?"1,2,3,4,5,6":"1,2";
         out.push_back({"unsupported/isolation_"+(n=="."?std::string("variable"):n),header(declaration("INFO","U",n,"Integer")+declaration("INFO","DP","1","Integer")+declaration("FORMAT","X",n,"Integer")+declaration("FORMAT","Y","1","Integer"),"Z")+row("U="+vals+";DP=12","X:Y\t"+vals+":9"),f,false});
     }
     {
@@ -135,6 +147,34 @@ inline std::vector<Fixture> fixtures() {
             auto sample=alt?(type=="Integer"?"F\t.,9":"F\t.,0.25"):"F\t.";
             out.push_back({"missing/"+type+(alt?"_A":"_scalar"),header(declaration("INFO","I",n,type)+declaration("FORMAT","F",n,type),"Z")+row(info,sample),f});
         }
+    }
+    // Number=R with a missing REF value: the ALT values keep their positions.
+    for(const auto& type:{std::string("Integer"),std::string("Float")}) {
+        auto f=base({"Z"}); alleles(f);
+        if(type=="Integer") {
+            ints(f.d1.in_int,"I",{missing_int()}); ints(f.d2.alt_int,"I",{7,9});
+            ints(f.d3.samp_int,"F",{missing_int()}); f.d3.samp_int[0].numb=1;
+            ints(f.d4.samp_int,"F",{9,11}); f.d4.samp_int[0].numb=-1;
+        } else {
+            floats(f.d1.in_float,"I",{missing_float()}); floats(f.d2.alt_float,"I",{0.5f,0.75f});
+            floats(f.d3.samp_float,"F",{missing_float()}); f.d3.samp_float[0].numb=1;
+            floats(f.d4.samp_float,"F",{0.25f,0.125f}); f.d4.samp_float[0].numb=-1;
+        }
+        auto info=type=="Integer"?"I=.,7,9":"I=.,0.5,0.75";
+        auto sample=type=="Integer"?"F\t.,9,11":"F\t.,0.25,0.125";
+        out.push_back({"missing/"+type+"_R_ref",header(declaration("INFO","I","R",type)+declaration("FORMAT","F","R",type),"Z")+row(info,sample),f});
+    }
+    // Number=R next to Number=A: both use the same DF2 and DF4 rows.
+    {
+        auto f=base({"Z"}); alleles(f);
+        f.d3.sample_GT.push_back({{static_cast<char>(122)},1});
+        ints(f.d1.in_int,"RI",{1}); ints(f.d2.alt_int,"RI",{2,3}); ints(f.d2.alt_int,"AI",{4,5});
+        ints(f.d3.samp_int,"RF",{6}); f.d3.samp_int[0].numb=1;
+        ints(f.d4.samp_int,"RF",{7,8}); ints(f.d4.samp_int,"AF",{9,10});
+        for(auto& c:f.d4.samp_int) c.numb=-1;
+        auto meta=declaration("INFO","RI","R","Integer")+declaration("INFO","AI","A","Integer")
+                 +declaration("FORMAT","GT","1","String")+declaration("FORMAT","RF","R","Integer")+declaration("FORMAT","AF","A","Integer");
+        out.push_back({"combinations/R_and_A",header(meta,"Z")+row("RI=1,2,3;AI=4,5","GT:RF:AF\t0/1:6,7,8:9,10"),f});
     }
     {
         auto f=base({"Z"}); floats(f.d3.samp_float,"F",{0.1f}); f.d3.samp_float[0].numb=1;

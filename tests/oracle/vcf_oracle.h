@@ -87,7 +87,8 @@ inline void value_equal(const std::string& actual, const std::string& expected,
                         const Field& field, size_t alt_count, const std::string& key) {
     if(field.type=="Flag") { expect_equal(actual,expected,key); return; }
     auto a=tokens(actual,','), e=tokens(expected,',');
-    const size_t count=field.number=="A"?alt_count:static_cast<size_t>(std::stoul(field.number));
+    // Number=A has one value per ALT; Number=R one for REF and one per ALT.
+    const size_t count=field.number=="A"?alt_count:field.number=="R"?alt_count+1:static_cast<size_t>(std::stoul(field.number));
     // A single dot represents an entirely missing field, including an array.
     if(actual==".") a.assign(count,".");
     if(expected==".") e.assign(count,".");

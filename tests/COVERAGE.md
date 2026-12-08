@@ -8,8 +8,8 @@ The suite exercises the principal supported type/cardinality paths, but it does 
 
 | Dimension | Existing coverage | Audit additions / limits |
 |---|---|---|
-| INFO | Integer/Float/String × Number=1/A; Flag Number=0 | Combined all six payload classes and a flag in one record |
-| FORMAT | Integer/Float/String × scalar/fixed/A, alone and following GT | Combined scalar, fixed and A fields of all three types |
+| INFO | Integer/Float/String × Number=1/A/R; Flag Number=0 | Combined all six payload classes and a flag in one record |
+| FORMAT | Integer/Float/String × scalar/fixed/A/R, alone and following GT | Combined scalar, fixed and A fields of all three types |
 | DF1–DF4 interaction | Mostly isolated types; integer sample/allele interaction | Three all-dataframe fixtures: no GT, present GT, missing GT |
 | Missing arrays | Leading numeric missing values | Leading, middle and trailing slots for Integer/Float/String fixed arrays |
 | Names | Digit suffixes, prefix overlap, INFO/FORMAT same ID | Already covered; not every name/type combination |
@@ -21,13 +21,15 @@ The suite exercises the principal supported type/cardinality paths, but it does 
 
 ## Deliberate limits
 
-Number=R/G/., fixed-size INFO arrays, Character, non-diploid/partially missing GT and nonstandard FORMAT flags are outside the declared lossless subset. Unsupported-field isolation cases assert only that supported neighbours survive parsing. Overflow/nonfinite float serialization and arbitrary inconsistent dataframe mutations are outside this suite's current contract.
+Number=G/., fixed-size INFO arrays, Character, non-diploid/partially missing GT and nonstandard FORMAT flags are outside the declared lossless subset. Unsupported-field isolation cases assert only that supported neighbours survive parsing. Overflow/nonfinite float serialization and arbitrary inconsistent dataframe mutations are outside this suite's current contract.
 
 Supported does not mean defect-free: tests assert intended semantics and may expose existing bugs. No new expected-failure entries were added without native reproduction. See the README ledger for existing review candidates.
 
 ## Reading and extending the suite
 
 The complete expanded IDs are in [TEST_CASES.md](TEST_CASES.md). The 12 fixtures added by this audit create 36 default conversion tests, bringing the inventory to 204 default cases plus three extended cases. The mixed fixtures expose interactions cheaply, but an early assertion failure can mask later defects in that same fixture; isolated cases remain necessary for diagnosis.
+
+Number=R support added 12 fixtures, so 36 cases: INFO and FORMAT R for each type, a missing REF value for Integer and Float, and R next to A in the same record. It also removed the `unsupported/isolation_R` parse case.
 
 Prioritize the remaining gaps above based on intended datasets. Do not claim exhaustive combinations: scalar counts, field sets, sample counts, field ordering and missingness produce an unbounded space. A future pairwise matrix can make interaction coverage measurable without multiplying the fast suite indiscriminately.
 
