@@ -5,9 +5,12 @@
 #include <iterator>
 #include <cstdio>
 #include <cctype>
+#include <cstdlib>
 #include <stdexcept>
 #include <omp.h>
 #include <cmath>
+#include <algorithm>
+#include <numeric>
 
 
 VCFReconstructor::VCFReconstructor(const std::string& output_vcf_path,
@@ -16,10 +19,17 @@ VCFReconstructor::VCFReconstructor(const std::string& output_vcf_path,
       header_text(header_text) {
 }
 
-/*Strip trailing digits from a field name: cuVCF splits Number>1 into AD0, AD1,...*/
-static std::string stripTrailingDigits(const std::string& name){
+/*Base ID of a FORMAT column. A declared ID like PS1 stays as it is. A split column (AD0, AD1, ...)
+  loses one digit at a time until it matches an ID declared with a fixed Number greater than 1,
+  so AF20 gives AF2 and not AF. Without a match all trailing digits are removed*/
+static std::string formatBase(const std::string& name, const std::map<std::string, std::string>& numbers){
+    if (numbers.count(name)) return name;
     std::string r = name;
-    while(!r.empty() && std::isdigit(static_cast<unsigned char>(r.back()))) r.pop_back();
+    while (!r.empty() && std::isdigit(static_cast<unsigned char>(r.back()))) {
+        r.pop_back();
+        auto it = numbers.find(r);
+        if (it != numbers.end() && std::atoi(it->second.c_str()) > 1) return r;
+    }
     return r;
 }
 
@@ -78,15 +88,13 @@ std::vector<VCFReconstructor::ChunkCursor> VCFReconstructor::computeChunkCursor(
     const var_columns_df& df1,
     const alt_columns_df& df2,
     const alt_format_df& df4,
+    const std::vector<unsigned int>& rows,
     int num_threads
 ) {
-    size_t total_vars = df1.var_number.size();
+    size_t total_vars = rows.size();
     size_t chunk_size = (total_vars + num_threads - 1) / num_threads;
-    
-    std::vector<ChunkCursor> chunks(num_threads);
 
-    size_t df2_pos = 0;
-    size_t df4_pos = 0;
+    std::vector<ChunkCursor> chunks(num_threads);
 
     for(int c = 0; c < num_threads; c++){
         size_t var_start = std::min(c * chunk_size, total_vars);
@@ -94,18 +102,16 @@ std::vector<VCFReconstructor::ChunkCursor> VCFReconstructor::computeChunkCursor(
 
         chunks[c].var_start = var_start;
         chunks[c].var_end = var_end;
-        chunks[c].df2_start = df2_pos;
-        chunks[c].df4_start = df4_pos;
+        chunks[c].df2_start = 0;
+        chunks[c].df4_start = 0;
 
         if(var_start == var_end) continue;       //empty chunk: nothing to write
 
-        unsigned int last_var_id = df1.var_number[var_end - 1];
-        while(df2_pos < df2.var_id.size() && df2.var_id[df2_pos] <= last_var_id){
-            df2_pos++;
-        }
-        while(df4_pos < df4.var_id.size() && df4.var_id[df4_pos] <= last_var_id){
-            df4_pos++;
-        }
+        // DF2 and DF4 are sorted by var_id: start at the rows of the chunk's first variant.
+        // formatVariant() then skips forward over the rows of the variants not in the selection.
+        unsigned int first_var_id = df1.var_number[rows[var_start]];
+        chunks[c].df2_start = std::lower_bound(df2.var_id.begin(), df2.var_id.end(), first_var_id) - df2.var_id.begin();
+        chunks[c].df4_start = std::lower_bound(df4.var_id.begin(), df4.var_id.end(), first_var_id) - df4.var_id.begin();
     }
     return chunks;
 }
@@ -114,7 +120,20 @@ void VCFReconstructor::run(const var_columns_df& df1,
                             const alt_columns_df& df2,
                             const sample_columns_df& df3,
                             const alt_format_df& df4,
-                            int num_threads) 
+                            int num_threads)
+{
+    // Every variant, in file order
+    std::vector<unsigned int> rows(df1.var_number.size());
+    std::iota(rows.begin(), rows.end(), 0u);
+    run(df1, df2, df3, df4, num_threads, rows);
+}
+
+void VCFReconstructor::run(const var_columns_df& df1,
+                            const alt_columns_df& df2,
+                            const sample_columns_df& df3,
+                            const alt_format_df& df4,
+                            int num_threads,
+                            const std::vector<unsigned int>& rows)
 {
 
     if(num_threads < 1) num_threads = 1;    
@@ -154,6 +173,21 @@ void VCFReconstructor::run(const var_columns_df& df1,
     }
     has_gt = gt_in_df3 || gt_in_df4;
 
+    // Number=R fields: the REF column (DF1 / DF3) has the same name as the ALT column (DF2 / DF4)
+    auto pair_r = [](const auto& ref_cols, const auto& alt_cols, std::vector<int>& alt_to_ref, std::vector<char>& ref_is_r) {
+        alt_to_ref.assign(alt_cols.size(), -1);
+        ref_is_r.assign(ref_cols.size(), 0);
+        for (size_t a = 0; a < alt_cols.size(); a++)
+            for (size_t r = 0; r < ref_cols.size(); r++)
+                if (ref_cols[r].name == alt_cols[a].name) { alt_to_ref[a] = (int)r; ref_is_r[r] = 1; break; }
+    };
+    pair_r(df1.in_int,       df2.alt_int,    r_info_int,    df1_int_r);
+    pair_r(df1.in_float,     df2.alt_float,  r_info_float,  df1_float_r);
+    pair_r(df1.in_string,    df2.alt_string, r_info_string, df1_string_r);
+    pair_r(df3.samp_int,     df4.samp_int,    r_fmt_int,    df3_int_r);
+    pair_r(df3.samp_float,   df4.samp_float,  r_fmt_float,  df3_float_r);
+    pair_r(df3.samp_string,  df4.samp_string, r_fmt_string, df3_string_r);
+
     // 4. Pre-build the FORMAT string (e.g., "GT:AD:DP:GQ")
     // We only need to build this once because cuVCF enforces a uniform FORMAT across all variants  
     format_str = "";
@@ -164,7 +198,8 @@ void VCFReconstructor::run(const var_columns_df& df1,
         // E.g., if we see AD0, AD1, we only append "AD" to the format string once
         std::string prev_base = "";
         for (size_t i = 0; i < df3.samp_int.size(); i++) {
-            std::string base = stripTrailingDigits(df3.samp_int[i].name);
+            if (df3_int_r[i]) continue;   // Number=R: written with its DF4 column
+            std::string base = formatBase(df3.samp_int[i].name, format_numbers);
             if (base != prev_base) {
                 if (!format_str.empty()) format_str += ":";
                 format_str += base;
@@ -175,7 +210,8 @@ void VCFReconstructor::run(const var_columns_df& df1,
         // Group DF3 float fields
         prev_base = "";
         for (size_t i = 0; i < df3.samp_float.size(); i++) {
-            std::string base = stripTrailingDigits(df3.samp_float[i].name);
+            if (df3_float_r[i]) continue;   // Number=R: written with its DF4 column
+            std::string base = formatBase(df3.samp_float[i].name, format_numbers);
             if (base != prev_base) {
                 if (!format_str.empty()) format_str += ":";
                 format_str += base;
@@ -183,16 +219,22 @@ void VCFReconstructor::run(const var_columns_df& df1,
             }
         }
 
-        // DF3 string fields are usually singular (no grouping needed)
+        // Group DF3 string fields (a String with Number=3 is split into X0, X1, X2)
+        prev_base = "";
         for (size_t i = 0; i < df3.samp_string.size(); i++) {
-            if (!format_str.empty()) format_str += ":";
-            format_str += df3.samp_string[i].name;
+            if (df3_string_r[i]) continue;   // Number=R: written with its DF4 column
+            std::string base = formatBase(df3.samp_string[i].name, format_numbers);
+            if (base != prev_base) {
+                if (!format_str.empty()) format_str += ":";
+                format_str += base;
+                prev_base = base;
+            }
         }
 
         // Group DF4 integer fields (per-allele format fields)
         prev_base = "";
         for (size_t i = 0; i < df4.samp_int.size(); i++) {
-            std::string base = stripTrailingDigits(df4.samp_int[i].name);
+            std::string base = formatBase(df4.samp_int[i].name, format_numbers);
             if (base != prev_base) {
                 if (!format_str.empty()) format_str += ":";
                 format_str += base;
@@ -203,7 +245,7 @@ void VCFReconstructor::run(const var_columns_df& df1,
         // Group DF4 float fields
         prev_base = "";
         for (size_t i = 0; i < df4.samp_float.size(); i++) {
-            std::string base = stripTrailingDigits(df4.samp_float[i].name);
+            std::string base = formatBase(df4.samp_float[i].name, format_numbers);
             if (base != prev_base) {
                 if (!format_str.empty()) format_str += ":";
                 format_str += base;
@@ -219,37 +261,54 @@ void VCFReconstructor::run(const var_columns_df& df1,
     }
 
     // 5. Pre-compute chunk cursors 
-    std::vector<ChunkCursor> chunks = computeChunkCursor(df1, df2, df4, num_threads);
+    std::vector<ChunkCursor> chunks = computeChunkCursor(df1, df2, df4, rows, num_threads);
 
-    // 6. Parallel processing - each thread writes to its own temp file
+    // 6. Parallel processing - each thread writes to its own temp file.
+    // An exception must not leave the OpenMP region (std::terminate): keep the first one, rethrow below.
+    std::string error;
     #pragma omp parallel for num_threads(num_threads) schedule(static)
     for (int c = 0; c < num_threads; c++) {
-        std::string tmp_path = output_vcf_path + ".tmp_" + std::to_string(c);
-        std::ofstream tmp_file(tmp_path);
-        
-        // Each thread has its own local cursors — no shared state
-        size_t local_df2_cursor = chunks[c].df2_start;
-        size_t local_df4_cursor = chunks[c].df4_start;
+        try {
+            std::string tmp_path = output_vcf_path + ".tmp_" + std::to_string(c);
+            std::ofstream tmp_file(tmp_path);
+            if (!tmp_file.is_open())
+                throw std::runtime_error("Error opening temporary file: " + tmp_path);
 
-        for(size_t i = chunks[c].var_start; i < chunks[c].var_end; i++){
-            tmp_file << formatVariant(i, df1, df2, df3, df4,
-                                      local_df2_cursor,
-                                      local_df4_cursor) << "\n";
+            // Each thread has its own local cursors — no shared state
+            size_t local_df2_cursor = chunks[c].df2_start;
+            size_t local_df4_cursor = chunks[c].df4_start;
+
+            for(size_t p = chunks[c].var_start; p < chunks[c].var_end; p++){
+                tmp_file << formatVariant(rows[p], df1, df2, df3, df4,
+                                          local_df2_cursor,
+                                          local_df4_cursor) << "\n";
+            }
+            tmp_file.close();
+            if (!tmp_file)
+                throw std::runtime_error("Error writing temporary file: " + tmp_path);
+        } catch (const std::exception& e) {
+            #pragma omp critical(reconstructor_error)
+            if (error.empty()) error = e.what();
         }
-        tmp_file.close();
     }
 
-    // 7. Concatenate temp files in order
-    for(int c = 0; c < num_threads; c++){
+    // 7. Concatenate temp files in order. An empty chunk leaves an empty file: skip it, inserting
+    // the rdbuf() of an empty file sets failbit on vcf_file.
+    for(int c = 0; c < num_threads && error.empty(); c++){
         std::string tmp_path = output_vcf_path + ".tmp_" + std::to_string(c);
         std::ifstream tmp_file(tmp_path);
-        vcf_file << tmp_file.rdbuf();
-        tmp_file.close();
-        std::remove(tmp_path.c_str());
+        if (!tmp_file.is_open()) error = "Error reading temporary file: " + tmp_path;
+        else if (tmp_file.peek() != std::ifstream::traits_type::eof()) vcf_file << tmp_file.rdbuf();
     }
-    
+    for(int c = 0; c < num_threads; c++)
+        std::remove((output_vcf_path + ".tmp_" + std::to_string(c)).c_str());
+
     vcf_file.close();
-}
+    if (error.empty() && !vcf_file)
+        error = "Error writing output VCF file (disk full?): " + output_vcf_path;
+    if (!error.empty())
+        throw std::runtime_error(error + " - the output VCF is incomplete");
+} 
 
 std::string VCFReconstructor::formatVariant(int index,
                                              const var_columns_df& df1,
@@ -331,6 +390,7 @@ std::string VCFReconstructor::formatVariant(int index,
 
     // 5b. Integers
     for (size_t col = 0; col < df1.in_int.size(); col++) {
+        if (df1_int_r[col]) continue;   // REF part of a Number=R field: written with its DF2 column
         int val = df1.in_int[col].i_int[index];
         if (val != MISSING_INT && !(df1.in_int[col].name == "TSA" && val == TSA_UNKNOWN)) {
             if (!first_info) ss << ";";
@@ -345,6 +405,7 @@ std::string VCFReconstructor::formatVariant(int index,
 
     // 5c. Floats
     for (size_t col = 0; col < df1.in_float.size(); col++) {
+        if (df1_float_r[col]) continue;
         float val = (float)df1.in_float[col].i_float[index];
         if (!std::isnan(val)) {
             if (!first_info) ss << ";";
@@ -355,6 +416,7 @@ std::string VCFReconstructor::formatVariant(int index,
 
     // 5d. Strings
     for (size_t col = 0; col < df1.in_string.size(); col++) {
+        if (df1_string_r[col]) continue;
         const std::string& val = df1.in_string[col].i_string[index];
         if (!val.empty() && val != "." && val != "\0") {
             if (!first_info) ss << ";";
@@ -363,37 +425,20 @@ std::string VCFReconstructor::formatVariant(int index,
         }
     }
 
-    // 5e. Per-allele floats from DF2
-    // Fetch float data that is specific to each alternate allele (using alt_indices).
-    // Multiple values are joined by commas (e.g., "AF=0.5,0.2"). Missing values become ".".
-    for (size_t col = 0; col < df2.alt_float.size(); col++) {
-        std::string val_str = "";
-        bool has_data = false;
-        for (size_t idx = 0; idx < alt_indices.size(); idx++) {
-            float v = (float)df2.alt_float[col].i_float[alt_indices[idx]];
-            if (idx > 0) val_str += ",";
-            if (!std::isnan(v)) {
-                val_str += std::to_string(v);
-                has_data = true;
-            } else {
-                val_str += ".";
-            }
-        }
-        if (has_data) {
-            if (!first_info) ss << ";";
-            ss << stripTrailingDigits(df2.alt_float[col].name) << "=" << val_str;
-            first_info = false;
-        }
-    }
-
-    // 5f. Per-allele ints from DF2
+    // 5e. Per-allele ints from DF2
     // Fetch integer data specific to each alternate allele. Join with commas.
+    // A Number=R field starts with the REF value from its DF1 column
     for (size_t col = 0; col < df2.alt_int.size(); col++) {
         std::string val_str = "";
         bool has_data = false;
+        if (r_info_int[col] >= 0) {
+            int v = df1.in_int[r_info_int[col]].i_int[index];
+            val_str = (v != MISSING_INT) ? std::to_string(v) : ".";
+            has_data = (v != MISSING_INT);
+        }
         for (size_t idx = 0; idx < alt_indices.size(); idx++) {
             int v = df2.alt_int[col].i_int[alt_indices[idx]];
-            if (idx > 0) val_str += ",";
+            if (idx > 0 || r_info_int[col] >= 0) val_str += ",";
             if (v != MISSING_INT) {
                 val_str += std::to_string(v);
                 has_data = true;
@@ -403,7 +448,35 @@ std::string VCFReconstructor::formatVariant(int index,
         }
         if (has_data) {
             if (!first_info) ss << ";";
-            ss << stripTrailingDigits(df2.alt_int[col].name) << "=" << val_str;
+            ss << df2.alt_int[col].name << "=" << val_str;
+            first_info = false;
+        }
+    }
+
+    // 5f. Per-allele floats from DF2
+    // Fetch float data that is specific to each alternate allele (using alt_indices).
+    // Multiple values are joined by commas (e.g., "AF=0.5,0.2"). Missing values become ".".
+    for (size_t col = 0; col < df2.alt_float.size(); col++) {
+        std::string val_str = "";
+        bool has_data = false;
+        if (r_info_float[col] >= 0) {
+            float v = (float)df1.in_float[r_info_float[col]].i_float[index];
+            val_str = !std::isnan(v) ? std::to_string(v) : ".";
+            has_data = !std::isnan(v);
+        }
+        for (size_t idx = 0; idx < alt_indices.size(); idx++) {
+            float v = (float)df2.alt_float[col].i_float[alt_indices[idx]];
+            if (idx > 0 || r_info_float[col] >= 0) val_str += ",";
+            if (!std::isnan(v)) {
+                val_str += std::to_string(v);
+                has_data = true;
+            } else {
+                val_str += ".";
+            }
+        }
+        if (has_data) {
+            if (!first_info) ss << ";";
+            ss << df2.alt_float[col].name << "=" << val_str;
             first_info = false;
         }
     }
@@ -413,9 +486,15 @@ std::string VCFReconstructor::formatVariant(int index,
     for (size_t col = 0; col < df2.alt_string.size(); col++) {
         std::string val_str = "";
         bool has_data = false;
+        if (r_info_string[col] >= 0) {
+            const std::string& v = df1.in_string[r_info_string[col]].i_string[index];
+            const bool present = !v.empty() && v != ".";
+            val_str = present ? v : ".";
+            has_data = present;
+        }
         for (size_t idx = 0; idx < alt_indices.size(); idx++) {
             const std::string& v = df2.alt_string[col].i_string[alt_indices[idx]];
-            if (idx > 0) val_str += ",";
+            if (idx > 0 || r_info_string[col] >= 0) val_str += ",";
             if (!v.empty() && v != "\0") {
                 val_str += v;
                 has_data = true;
@@ -425,7 +504,7 @@ std::string VCFReconstructor::formatVariant(int index,
         }
         if (has_data) {
             if (!first_info) ss << ";";
-            ss << stripTrailingDigits(df2.alt_string[col].name) << "=" << val_str;
+            ss << df2.alt_string[col].name << "=" << val_str;
             first_info = false;
         }
     }
@@ -486,43 +565,26 @@ std::string VCFReconstructor::formatVariant(int index,
             {
                 size_t col = 0;
                 while (col < df3.samp_int.size()) {
-                    std::string base = stripTrailingDigits(df3.samp_int[col].name);
+                    if (df3_int_r[col]) { col++; continue; }   // Number=R: written with its DF4 column
+                    std::string base = formatBase(df3.samp_int[col].name, format_numbers);
                     if (!sample_data.empty()) sample_data += ":";
 
-                    // Count how many columns belong to this group
-                    size_t group_start = col;
-                    size_t group_end = col;
-                    while (group_end < df3.samp_int.size() &&
-                        stripTrailingDigits(df3.samp_int[group_end].name) == base)
-                        group_end++;
-                    size_t group_size = group_end - group_start;
-
-                    // Compute how many values to actually print
-                    size_t limit;
-                    if (group_size > 1) {
-                        std::string number = format_numbers.count(base) ? format_numbers[base] : "R";
-                        size_t real_values = (number == "A") ? alt_indices.size()
-                                                             : alt_indices.size() + 1;
-                        limit = std::min(group_size, real_values);
-                    } else {
-                        limit = 1;
-                    }
-
+                    // Each column is one position of the array: a missing value keeps its place
                     std::string group_val = "";
-                    size_t printed = 0;
+                    bool any = false;
                     while (col < df3.samp_int.size() &&
-                        stripTrailingDigits(df3.samp_int[col].name) == base) {
-                        if (printed < limit) {
-                            int v = df3.samp_int[col].i_int[df3_idx];
-                            if (v != MISSING_INT) {
-                                if (!group_val.empty()) group_val += ",";
-                                group_val += std::to_string(v);
-                            }
-                            printed++;
+                        formatBase(df3.samp_int[col].name, format_numbers) == base) {
+                        if (!group_val.empty()) group_val += ",";
+                        int v = df3.samp_int[col].i_int[df3_idx];
+                        if (v != MISSING_INT) {
+                            group_val += std::to_string(v);
+                            any = true;
+                        } else {
+                            group_val += ".";
                         }
-                        col++; // advance to consume the entire group
+                        col++;
                     }
-                    sample_data += group_val.empty() ? "." : group_val;
+                    sample_data += any ? group_val : ".";
                 }
             }
 
@@ -531,65 +593,70 @@ std::string VCFReconstructor::formatVariant(int index,
             {
                 size_t col = 0;
                 while (col < df3.samp_float.size()) {
-                    std::string base = stripTrailingDigits(df3.samp_float[col].name);
+                    if (df3_float_r[col]) { col++; continue; }
+                    std::string base = formatBase(df3.samp_float[col].name, format_numbers);
                     if (!sample_data.empty()) sample_data += ":";
 
-                    size_t group_start = col;
-                    size_t group_end = col;
-                    while (group_end < df3.samp_float.size() &&
-                        stripTrailingDigits(df3.samp_float[group_end].name) == base)
-                        group_end++;
-                    size_t group_size = group_end - group_start;
-
-                    size_t limit;
-                    if (group_size > 1) {
-                        std::string number = format_numbers.count(base) ? format_numbers[base] : "R";
-                        size_t real_values = (number == "A") ? alt_indices.size()
-                                                             : alt_indices.size() + 1;
-                        limit = std::min(group_size, real_values);
-                    } else {
-                        limit = 1;
-                    }
-
+                    // Each column is one position of the array: a missing value keeps its place
                     std::string group_val = "";
-                    size_t printed = 0;
-                    while (col < df3.samp_float.size() &&
-                        stripTrailingDigits(df3.samp_float[col].name) == base) {
-                        if (printed < limit) {
-                            float v = (float)df3.samp_float[col].i_float[df3_idx];
-                            if (!std::isnan(v)) {
-                                if (!group_val.empty()) group_val += ",";
-                                group_val += std::to_string(v);
-                            }
-                            printed++;
+                    bool any = false;
+                    while(col < df3.samp_float.size() && formatBase(df3.samp_float[col].name, format_numbers) == base){
+                        if(!group_val.empty()) group_val += ",";
+
+                        float v = (float)df3.samp_float[col].i_float[df3_idx];
+
+                        if(!std::isnan(v)){
+                            group_val += std::to_string(v);
+                            any = true;
+                        }else{
+                            group_val += ".";
                         }
                         col++;
                     }
-                    sample_data += group_val.empty() ? "." : group_val;
+                    sample_data+=any ? group_val : ".";
                 }
             }
 
             // --- DF3 string fields ---
-            // Append single string fields
-            for (size_t col = 0; col < df3.samp_string.size(); col++) {
-                if (!sample_data.empty()) sample_data += ":";
-                const std::string& s_val = df3.samp_string[col].i_string[df3_idx];
-                sample_data += s_val.empty() ? "." : s_val;
+            // Re-group array fields (X0, X1, X2 -> a,b,c), a missing value stays "." in its position
+            {
+                size_t col = 0;
+                while (col < df3.samp_string.size()) {
+                    if (df3_string_r[col]) { col++; continue; }
+                    if (!sample_data.empty()) sample_data += ":";
+                    std::string base = formatBase(df3.samp_string[col].name, format_numbers);
+                    std::string group_val = "";
+                    bool any = false;
+                    size_t group_start = col;
+                    while (col < df3.samp_string.size() && formatBase(df3.samp_string[col].name, format_numbers) == base) {
+                        if (col != group_start) group_val += ",";
+                        const std::string& s_val = df3.samp_string[col].i_string[df3_idx];
+                        if (s_val.empty()) group_val += ".";
+                        else { group_val += s_val; any = true; }
+                        col++;
+                    }
+                    sample_data += any ? group_val : ".";
+                }
             }
 
             // --- DF4 per-allele fields ---
-            // Extract sample-specific and allele-specific data
-            if (start_df4 != -1) {
+            // Extract sample-specific and allele-specific data. Written also when the variant has no DF4
+            // rows: a Number=R field still has its REF value, and missing fields at the end are removed below.
+            {
                 // DF4 ints (grouped)
                 {
                     size_t col = 0;
                     while (col < df4.samp_int.size()) {
-                        std::string base = stripTrailingDigits(df4.samp_int[col].name);
+                        std::string base = formatBase(df4.samp_int[col].name, format_numbers);
                         std::string field_val = "";
+                        if (r_fmt_int[col] >= 0) {   // Number=R: REF value first, from its DF3 column
+                            int v = df3.samp_int[r_fmt_int[col]].i_int[df3_idx];
+                            field_val = (v != MISSING_INT) ? std::to_string(v) : ".";
+                        }
 
                         // Identify the bounds of the current group (e.g., AD0, AD1)
                         size_t group_start = col;
-                        while (col < df4.samp_int.size() && stripTrailingDigits(df4.samp_int[col].name) == base) {
+                        while (col < df4.samp_int.size() && formatBase(df4.samp_int[col].name, format_numbers) == base) {
                             col++;
                         }
 
@@ -605,7 +672,7 @@ std::string VCFReconstructor::formatVariant(int index,
                             }
                             k++;
                         }
-                        sample_data += ":";
+                        if (!sample_data.empty()) sample_data += ":";
                         sample_data += field_val.empty() ? "." : field_val;
                     }
                 }
@@ -614,11 +681,15 @@ std::string VCFReconstructor::formatVariant(int index,
                 {
                     size_t col = 0;
                     while (col < df4.samp_float.size()) {
-                        std::string base = stripTrailingDigits(df4.samp_float[col].name);
+                        std::string base = formatBase(df4.samp_float[col].name, format_numbers);
                         std::string field_val = "";
+                        if (r_fmt_float[col] >= 0) {
+                            float v = (float)df3.samp_float[r_fmt_float[col]].i_float[df3_idx];
+                            field_val = !std::isnan(v) ? std::to_string(v) : ".";
+                        }
 
                         size_t group_start = col;
-                        while (col < df4.samp_float.size() && stripTrailingDigits(df4.samp_float[col].name) == base) {
+                        while (col < df4.samp_float.size() && formatBase(df4.samp_float[col].name, format_numbers) == base) {
                             col++;
                         }
                         size_t k = static_cast<size_t>(start_df4);
@@ -632,7 +703,7 @@ std::string VCFReconstructor::formatVariant(int index,
                             }
                             k++;
                         }
-                        sample_data += ":";
+                        if (!sample_data.empty()) sample_data += ":";
                         sample_data += field_val.empty() ? "." : field_val;
                     }
                 }
@@ -640,6 +711,10 @@ std::string VCFReconstructor::formatVariant(int index,
                 // DF4 strings (no grouping)
                 for (size_t col = 0; col < df4.samp_string.size(); col++) {
                     std::string field_val = "";
+                    if (r_fmt_string[col] >= 0) {
+                        const std::string& v = df3.samp_string[r_fmt_string[col]].i_string[df3_idx];
+                        field_val = v.empty() ? "." : v;
+                    }
                     size_t k = static_cast<size_t>(start_df4);
                     while (k < df4.var_id.size() && df4.var_id[k] == current_var_id) {
                         if (df4.samp_id[k] == static_cast<unsigned short>(i)) {
@@ -649,7 +724,7 @@ std::string VCFReconstructor::formatVariant(int index,
                         }
                         k++;
                     }
-                    sample_data += ":";
+                    if (!sample_data.empty()) sample_data += ":";
                     sample_data += field_val.empty() ? "." : field_val;
                 }
             }

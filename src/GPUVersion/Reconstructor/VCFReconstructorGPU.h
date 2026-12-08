@@ -15,9 +15,16 @@
 #include <condition_variable>
 #include <queue>
 
+// Defaults; each can be overridden at compile time, e.g. -DCHUNK_SIZE=50000
+#ifndef CHUNK_SIZE
 #define CHUNK_SIZE   10000
+#endif
+#ifndef BLOCK_SIZE
 #define BLOCK_SIZE   128
+#endif
+#ifndef NUM_BLOCKS
 #define NUM_BLOCKS   1024
+#endif
 
 // Vectors backed by pinned (page-locked) host memory: every one of these is
 // used as a cudaMemcpy source in uploadToDevice(), so pinning them is what
@@ -27,6 +34,7 @@ using PinnedUintVec = std::vector<unsigned int, PinnedAllocator<unsigned int>>;
 using PinnedIntVec  = std::vector<int, PinnedAllocator<int>>;
 using PinnedHalfVec = std::vector<__half, PinnedAllocator<__half>>;
 using PinnedU8Vec   = std::vector<uint8_t, PinnedAllocator<uint8_t>>;
+using PinnedU16Vec  = std::vector<uint16_t, PinnedAllocator<uint16_t>>;
 
 /**
  * @brief Staging structure residing in system RAM (Host).
@@ -57,16 +65,38 @@ struct HostBuffers {
     PinnedCharVec alt_string_buffer;  ///< Temporary flat host buffer for INFO-ALT strings.
     PinnedUintVec alt_string_offsets; ///< Temporary offsets for INFO-ALT strings.
 
-    // DF3
-    PinnedCharVec sample_buffer;      ///< Pre-calculated patient data buffer
-    PinnedUintVec sample_offsets;     ///< Offsets for patient strings
+    // DF3 and DF4 columns of the chunk's sample cells (cell k = r * num_samples + s), see DeviceSampleColumns
+    PinnedCharVec gt_buf;             ///< DF3 GT code of each cell
+    PinnedIntVec  d3_int_buf;         ///< DF3 integer columns, field by field
+    PinnedHalfVec d3_float_buf;       ///< DF3 float columns, field by field
+    PinnedCharVec d3_string_buf;      ///< DF3 strings, '\0'-terminated
+    PinnedUintVec d3_string_offsets;  ///< Offset of each DF3 string, field by field
+    PinnedUintVec d4_cell_start;      ///< First gathered DF4 row of each cell
+    PinnedUintVec d4_cell_count;      ///< Number of DF4 rows of each cell
+    std::vector<unsigned int> d4_rows; ///< DF4 rows of the chunk, gathered cell by cell
+    int           df4_count = 0;      ///< d4_rows.size()
+    PinnedIntVec  d4_int_buf;         ///< DF4 integer columns of the gathered rows, field by field
+    PinnedHalfVec d4_float_buf;       ///< DF4 float columns of the gathered rows, field by field
+    PinnedCharVec d4_string_buf;      ///< DF4 strings, '\0'-terminated
+    PinnedUintVec d4_string_offsets;  ///< Offset of each DF4 string, field by field
+    PinnedCharVec d4_gt_buf;          ///< DF4 GT code of each gathered row
+    std::vector<size_t> sample_bound; ///< Upper bound of the sample part of each line ('\t' and cell text)
+
     PinnedUintVec line_start;         ///< Where each output line starts in d_output: prefix sum of the per-line upper bounds, chunk_size + 1 entries
 
+    // DF1 fixed-size columns of the selected variants, gathered: a selection need not be contiguous
+    PinnedUintVec var_number_buf;     ///< var_number of each variant of the chunk
+    PinnedU16Vec  chrom_buf;          ///< CHROM codes
+    PinnedUintVec pos_buf;            ///< POS
+    PinnedHalfVec qual_buf;           ///< QUAL
+    PinnedCharVec filter_buf;         ///< FILTER codes
+    PinnedUintVec df2_rows;           ///< DF2 rows of the chunk's alleles, in order
+    PinnedUintVec df2_var_id_buf;     ///< var_id of those DF2 rows
+
     // Chunk Metadata
-    int chunk_size  = 0;  ///< Size of the variant chunk
-    int chunk_start = 0;  ///< Starting index in DF1
-    int chunk_end   = 0;  ///< Ending index in DF1
-    int df2_start   = 0;  ///< Synchronized starting index in DF2
+    int chunk_size = 0;                  ///< Number of variants in the chunk
+    const unsigned int* rows = nullptr;  ///< DF1 rows of the chunk: rows[0 .. chunk_size)
+    int df2_start  = 0;                  ///< First DF2 row that can belong to the chunk
 };
 
 // Per-phase blocking timings (alloc/u2d/kernel/write/free) are gone: once
@@ -135,6 +165,18 @@ public:
                      const alt_format_df& df4,
                      int num_threads);
 
+    /**
+     * @brief Same as run(), but writes only the given DF1 rows, in this order.
+     *
+     * @param rows Sorted, unique DF1 row indices (the var_number values) to write.
+     */
+    TimingResult run(const var_columns_df& df1,
+                     const alt_columns_df& df2,
+                     const sample_columns_df& df3,
+                     const alt_format_df& df4,
+                     int num_threads,
+                     const std::vector<unsigned int>& rows);
+
 private:
     std::string output_vcf_path; ///< Path to the generated output VCF file.
     std::string header_text;     ///< The full VCF header string to be written at the top of the file.
@@ -183,6 +225,7 @@ private:
 
     std::vector<GroupInfo> df3_int_groups;   ///< Grouping logic for DF3 integer fields (handles multi-value keys).
     std::vector<GroupInfo> df3_float_groups; ///< Grouping logic for DF3 float fields.
+    std::vector<GroupInfo> df3_string_groups; ///< Grouping logic for DF3 string fields (X0, X1, X2 -> X).
     std::vector<GroupInfo> df4_int_groups;   ///< Grouping logic for DF4 integer fields.
     std::vector<GroupInfo> df4_float_groups; ///< Grouping logic for DF4 float fields.
 
@@ -199,7 +242,10 @@ private:
     size_t cap_df2_var_id[2] = {0, 0}, cap_alt_data[2] = {0, 0}, cap_alt_offsets[2] = {0, 0};
     size_t cap_alt_int[2] = {0, 0}, cap_alt_float[2] = {0, 0}, cap_alt_string_data[2] = {0, 0}, cap_alt_string_offsets[2] = {0, 0};
     size_t cap_compacted[2] = {0, 0};
-    size_t cap_temp_storage[2] = {0, 0}, cap_output[2] = {0, 0}, cap_sample_data[2] = {0, 0};
+    size_t cap_temp_storage[2] = {0, 0}, cap_output[2] = {0, 0};
+    size_t cap_d3_string_data[2] = {0, 0};
+    size_t cap_d4_int[2] = {0, 0}, cap_d4_float[2] = {0, 0}, cap_d4_gt[2] = {0, 0};
+    size_t cap_d4_string_data[2] = {0, 0}, cap_d4_string_offsets[2] = {0, 0};
     unsigned char* d_temp_storage[2] = {nullptr, nullptr}; ///< Persistent scratch storage for cub::DeviceScan, grown on demand.
 
     // Explicit CUDA streams (created in run(), destroyed at teardown). Chunk i
@@ -227,6 +273,7 @@ private:
     std::condition_variable cv_buffer_free;    ///< Notified when a buffer slot becomes available for reuse.
     bool write_buffer_busy[NUM_WRITE_BUFFERS] = {false, false}; ///< Tracks which pool slots are currently held by the writer thread.
     bool writer_should_stop = false;           ///< Set to true to signal the writer thread to exit after draining the queue.
+    bool writer_failed = false;                ///< Set by the writer thread when a disk write fails; checked at the end of run().
 
     std::thread   writer_thread; ///< Background thread responsible for writing compacted chunks to disk.
     std::ofstream* writer_out = nullptr; ///< Non-owning pointer to the output file stream managed by run().
@@ -261,25 +308,22 @@ private:
      * on the current chunk's content: ID/REF/ALT/INFO string totals, allele count)
      * are large enough for the current chunk, growing them only when needed.
      *
-     * @param df1 Core variants DataFrame.
-     * @param df2 Alternative alleles DataFrame.
-     * @param chunk_start Starting index in DF1.
-     * @param chunk_end Ending index in DF1.
-     * @param df2_start Starting index in DF2 corresponding to chunk_start.
+     * @param buffers The chunk already prepared by prepareHostBuffers(): sizes are read from it.
      * @param slot Which of the two buffer slots (0 or 1) to prepare.
      */
-    void allocateDevice(const var_columns_df& df1,
-                        const alt_columns_df& df2,
-                        int chunk_start,
-                        int chunk_end,
-                        int df2_start,
-                        int slot);
+    void allocateDevice(const HostBuffers& buffers, int slot);
 
     /**
      * @brief Safely deallocates all CUDA device memory to prevent memory leaks.
      * Called once after the main chunk loop (and from the destructor as a safety net).
      */
     void freeDevice();
+
+    /**
+     * @brief Frees the dataset constants shared by both slots: field names, FORMAT string and maps.
+     * Called at the end of run() and from the destructor, so they are freed after an error too.
+     */
+    void freeConstants();
 
     /**
      * @brief Populates the HostBuffers struct with flattened, contiguous data ready for optimal GPU transfer.
@@ -299,15 +343,10 @@ private:
     /**
      * @brief Transfers staging buffers (HostBuffers) from system RAM to GPU VRAM using cudaMemcpy.
      * 
-     * @param df1 Core variants DataFrame.
-     * @param df2 Alternative alleles DataFrame.
      * @param buffers The fully populated HostBuffers struct.
      * @param slot Which of the two buffer slots (0 or 1) to upload into; also selects streams[slot].
      */
-    void uploadToDevice(const var_columns_df& df1,
-                        const alt_columns_df& df2,
-                        const HostBuffers& buffers,
-                        int slot);
+    void uploadToDevice(const HostBuffers& buffers, int slot);
 
     /**
      * @brief Performs stream compaction using Prefix Sum (CUB) and writes the processed, contiguous chunk to disk.
@@ -325,47 +364,21 @@ private:
     void buildSampleNames(const sample_columns_df& df3);
 
     /**
-     * @brief Pre-processes and flattens complex, multi-allelic sample data into a contiguous character buffer using OpenMP.
-     * 
-     * @param df1 Core variants DataFrame.
-     * @param df2 Alternative alleles DataFrame.
+     * @brief Gathers the DF3 and DF4 columns of the chunk's sample cells for the kernel, which builds
+     * the cell text, and computes an upper bound of the sample part of each line (sample_bound).
+     *
+     * DF3 is dense (the cells of DF1 row i are i * num_samples .. + num_samples - 1). DF4 is sorted by
+     * var_id: the rows of each selected variant are found with a forward cursor and grouped by sample.
+     *
+     * @param df1 Core variants DataFrame (var_number of the selected rows).
      * @param df3 Sample core DataFrame.
      * @param df4 Intersected sample-allele DataFrame.
-     * @param chunk_size Number of variants in the current block.
-     * @param chunk_start Starting index in DF1.
-     * @param chunk_end Ending index in DF1.
-     * @param df2_start Starting index in DF2.
-     * @param buffer Output vector that will hold the flattened character data.
-     * @param offsets Output vector that will hold the prefix-summed offsets for the character buffer.
+     * @param buffers The chunk's HostBuffers: rows and chunk_size are read, the sample buffers are filled.
      */
-    void buildSampleStrings(const var_columns_df& df1,
-                        const alt_columns_df& df2,
-                        const sample_columns_df& df3,
-                        const alt_format_df& df4,
-                        int chunk_size,
-                        int chunk_start,
-                        int chunk_end,
-                        int df2_start,
-                        PinnedCharVec& buffer,
-                        PinnedUintVec& offsets);
-
-    /**
-     * @brief Pins (page-locks) the DF1/DF2 host arrays that are copied directly
-     * to the device every chunk in uploadToDevice() (var_number, chrom, pos,
-     * qual, filter, var_id). Called once at the start of run(); paired with
-     * unregisterHostInputBuffers() at the end.
-     *
-     * @param df1 Core variants DataFrame.
-     * @param df2 Alternative alleles DataFrame.
-     */
-    void registerHostInputBuffers(const var_columns_df& df1, const alt_columns_df& df2);
-
-    /**
-     * @brief Undoes registerHostInputBuffers(); must be called before df1/df2's
-     * underlying memory could be freed or reallocated by the caller.
-     */
-    void unregisterHostInputBuffers(const var_columns_df& df1, const alt_columns_df& df2);
-
+    void prepareSampleColumns(const var_columns_df& df1,
+                              const sample_columns_df& df3,
+                              const alt_format_df& df4,
+                              HostBuffers& buffers);
 };
 
 #endif

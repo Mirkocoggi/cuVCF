@@ -2,6 +2,7 @@
 #include "DeviceUtils.cuh"
 #include <sstream>
 #include <cctype>
+#include <cstdlib>
 #include <cstring>
 #include <algorithm>
 #include <omp.h>
@@ -11,11 +12,19 @@
 #include <climits>
 #include <stdexcept>
 #include <cmath>
+#include <numeric>
 
-/*Strip trailing digits from a field name: cuVCF splits Number>1 into AD0, AD1,...*/
-static std::string stripTrailingDigits(const std::string& name){
+/*Base ID of a FORMAT column. A declared ID like PS1 stays as it is. A split column (AD0, AD1, ...)
+  loses one digit at a time until it matches an ID declared with a fixed Number greater than 1,
+  so AF20 gives AF2 and not AF. Without a match all trailing digits are removed*/
+static std::string formatBase(const std::string& name, const std::map<std::string, std::string>& numbers){
+    if (numbers.count(name)) return name;
     std::string r = name;
-    while(!r.empty() && std::isdigit(static_cast<unsigned char>(r.back()))) r.pop_back();
+    while (!r.empty() && std::isdigit(static_cast<unsigned char>(r.back()))) {
+        r.pop_back();
+        auto it = numbers.find(r);
+        if (it != numbers.end() && std::atoi(it->second.c_str()) > 1) return r;
+    }
     return r;
 }
 
@@ -135,9 +144,19 @@ void VCFReconstructorGPU::freeDevice(){
         safe_cuda_free(d_df2[s].alt_string_data);
         safe_cuda_free(d_df2[s].alt_string_offsets);
 
-        // --- DF3/DF4 (Packed Sample Data) ---
-        safe_cuda_free(d_df3[s].sample_data);
-        safe_cuda_free(d_df3[s].sample_offsets);
+        // --- DF3/DF4 sample columns of the chunk ---
+        safe_cuda_free(d_df3[s].gt_codes);
+        safe_cuda_free(d_df3[s].int_vals);
+        safe_cuda_free(d_df3[s].float_vals);
+        safe_cuda_free(d_df3[s].string_data);
+        safe_cuda_free(d_df3[s].string_offsets);
+        safe_cuda_free(d_df3[s].cell_start);
+        safe_cuda_free(d_df3[s].cell_count);
+        safe_cuda_free(d_df3[s].alt_int_vals);
+        safe_cuda_free(d_df3[s].alt_float_vals);
+        safe_cuda_free(d_df3[s].alt_string_data);
+        safe_cuda_free(d_df3[s].alt_string_offsets);
+        safe_cuda_free(d_df3[s].alt_gt);
 
         // --- Compaction scratch (persistent across chunks, see writeChunk()) ---
         safe_cuda_free(d_compacted[s]);
@@ -145,8 +164,45 @@ void VCFReconstructorGPU::freeDevice(){
         cap_id_data[s] = cap_ref_data[s] = cap_in_string_data[s] = 0;
         cap_df2_var_id[s] = cap_alt_data[s] = cap_alt_offsets[s] = 0;
         cap_alt_int[s] = cap_alt_float[s] = cap_alt_string_data[s] = cap_alt_string_offsets[s] = 0;
-        cap_compacted[s] = cap_temp_storage[s] = cap_output[s] = cap_sample_data[s] = 0;
+        cap_compacted[s] = cap_temp_storage[s] = cap_output[s] = 0;
+        cap_d3_string_data[s] = cap_d4_int[s] = cap_d4_float[s] = cap_d4_gt[s] = 0;
+        cap_d4_string_data[s] = cap_d4_string_offsets[s] = 0;
     }
+}
+
+// Frees the dataset constants allocated once in run(). d_df1[0]/d_df1[1] (and the matching d_df2/d_df3
+// fields) share the same pointer, so each is freed once via slot 0 and nulled in slot 1 to avoid a double free.
+void VCFReconstructorGPU::freeConstants(){
+    safe_cuda_free(d_df1[0].int_names);         d_df1[1].int_names        = nullptr;
+    safe_cuda_free(d_df1[0].float_names);       d_df1[1].float_names      = nullptr;
+    safe_cuda_free(d_df1[0].flag_names);        d_df1[1].flag_names       = nullptr;
+    safe_cuda_free(d_df1[0].string_names);      d_df1[1].string_names     = nullptr;
+    safe_cuda_free(d_df2[0].alt_int_names);     d_df2[1].alt_int_names    = nullptr;
+    safe_cuda_free(d_df2[0].alt_float_names);   d_df2[1].alt_float_names  = nullptr;
+    safe_cuda_free(d_df2[0].alt_string_names);  d_df2[1].alt_string_names = nullptr;
+    safe_cuda_free(d_df3[0].format_str);        d_df3[1].format_str       = nullptr;
+    safe_cuda_free(d_df3[0].gt_strings);        d_df3[1].gt_strings       = nullptr;
+    safe_cuda_free(d_df3[0].gt_offsets);        d_df3[1].gt_offsets       = nullptr;
+    safe_cuda_free(d_df3[0].int_groups);        d_df3[1].int_groups       = nullptr;
+    safe_cuda_free(d_df3[0].float_groups);      d_df3[1].float_groups     = nullptr;
+    safe_cuda_free(d_df3[0].string_groups);     d_df3[1].string_groups    = nullptr;
+    safe_cuda_free(d_df3[0].alt_int_groups);    d_df3[1].alt_int_groups   = nullptr;
+    safe_cuda_free(d_df3[0].alt_float_groups);  d_df3[1].alt_float_groups = nullptr;
+    safe_cuda_free(d_df3[0].alt_int_ref);       d_df3[1].alt_int_ref      = nullptr;
+    safe_cuda_free(d_df3[0].alt_float_ref);     d_df3[1].alt_float_ref    = nullptr;
+    safe_cuda_free(d_df3[0].alt_string_ref);    d_df3[1].alt_string_ref   = nullptr;
+    safe_cuda_free(d_df1[0].int_is_r);          d_df1[1].int_is_r         = nullptr;
+    safe_cuda_free(d_df1[0].float_is_r);        d_df1[1].float_is_r       = nullptr;
+    safe_cuda_free(d_df1[0].string_is_r);       d_df1[1].string_is_r      = nullptr;
+    safe_cuda_free(d_df2[0].alt_int_ref);       d_df2[1].alt_int_ref      = nullptr;
+    safe_cuda_free(d_df2[0].alt_float_ref);     d_df2[1].alt_float_ref    = nullptr;
+    safe_cuda_free(d_df2[0].alt_string_ref);    d_df2[1].alt_string_ref   = nullptr;
+    safe_cuda_free(d_maps.chrom_strings);
+    safe_cuda_free(d_maps.chrom_offsets);
+    safe_cuda_free(d_maps.filter_strings);
+    safe_cuda_free(d_maps.filter_offsets);
+    safe_cuda_free(d_maps.tsa_strings);
+    safe_cuda_free(d_maps.tsa_offsets);
 }
 
 //Destructor
@@ -164,6 +220,7 @@ VCFReconstructorGPU::~VCFReconstructorGPU() {
         }
 
         freeDevice(); // Clean up VRAM
+        freeConstants();
 
         safe_stream_destroy(streams[0]);
         safe_stream_destroy(streams[1]);
@@ -172,34 +229,6 @@ VCFReconstructorGPU::~VCFReconstructorGPU() {
             if (h_compacted_pool[b]) cudaFreeHost(h_compacted_pool[b]);
         }
     } catch (...) {}
-}
-
-// Pins (page-locks) the DF1/DF2 arrays that uploadToDevice() copies directly
-// to the device every chunk, so those cudaMemcpy calls can later become truly
-// asynchronous. Guarded with !empty() because cudaHostRegister rejects a
-// zero-byte range.
-void VCFReconstructorGPU::registerHostInputBuffers(const var_columns_df& df1, const alt_columns_df& df2) {
-    if (!df1.var_number.empty())
-        gpuErrchk(cudaHostRegister((void*)df1.var_number.data(), df1.var_number.size() * sizeof(df1.var_number[0]), cudaHostRegisterDefault));
-    if (!df1.chrom.empty())
-        gpuErrchk(cudaHostRegister((void*)df1.chrom.data(), df1.chrom.size() * sizeof(df1.chrom[0]), cudaHostRegisterDefault));
-    if (!df1.pos.empty())
-        gpuErrchk(cudaHostRegister((void*)df1.pos.data(), df1.pos.size() * sizeof(df1.pos[0]), cudaHostRegisterDefault));
-    if (!df1.qual.empty())
-        gpuErrchk(cudaHostRegister((void*)df1.qual.data(), df1.qual.size() * sizeof(df1.qual[0]), cudaHostRegisterDefault));
-    if (!df1.filter.empty())
-        gpuErrchk(cudaHostRegister((void*)df1.filter.data(), df1.filter.size() * sizeof(df1.filter[0]), cudaHostRegisterDefault));
-    if (!df2.var_id.empty())
-        gpuErrchk(cudaHostRegister((void*)df2.var_id.data(), df2.var_id.size() * sizeof(df2.var_id[0]), cudaHostRegisterDefault));
-}
-
-void VCFReconstructorGPU::unregisterHostInputBuffers(const var_columns_df& df1, const alt_columns_df& df2) {
-    if (!df1.var_number.empty()) gpuErrchk(cudaHostUnregister((void*)df1.var_number.data()));
-    if (!df1.chrom.empty())      gpuErrchk(cudaHostUnregister((void*)df1.chrom.data()));
-    if (!df1.pos.empty())        gpuErrchk(cudaHostUnregister((void*)df1.pos.data()));
-    if (!df1.qual.empty())       gpuErrchk(cudaHostUnregister((void*)df1.qual.data()));
-    if (!df1.filter.empty())     gpuErrchk(cudaHostUnregister((void*)df1.filter.data()));
-    if (!df2.var_id.empty())     gpuErrchk(cudaHostUnregister((void*)df2.var_id.data()));
 }
 
 // One-time device allocation for buffers bounded by CHUNK_SIZE and per-dataset
@@ -244,9 +273,19 @@ void VCFReconstructorGPU::initDeviceBuffers(const var_columns_df& df1,
         gpuErrchk(cudaMalloc((void**)&d_df2[s].alt_start, (size_t)CHUNK_SIZE * sizeof(unsigned int)));
         gpuErrchk(cudaMalloc((void**)&d_df2[s].alt_count, (size_t)CHUNK_SIZE * sizeof(unsigned int)));
 
-        // --- DF3 (sample_data depends on the chunk's strings: grown in uploadToDevice()) ---
+        // --- DF3/DF4 columns of the sample cells: one entry per cell, at most CHUNK_SIZE * num_samples ---
+        // (strings and DF4 rows depend on the chunk's content: grown in allocateDevice())
         d_df3[s].num_samples = df3.numSample;
-        gpuErrchk( cudaMalloc(&d_df3[s].sample_offsets, (size_t)CHUNK_SIZE * df3.numSample * sizeof(unsigned int)));
+        const size_t cells = (size_t)CHUNK_SIZE * df3.numSample;
+        auto alloc = [](auto*& ptr, size_t elems) {
+            if (elems > 0) gpuErrchk(cudaMalloc((void**)&ptr, elems * sizeof(*ptr)));
+        };
+        if (d_df3[s].gt_mode == 1) alloc(d_df3[s].gt_codes, cells);
+        alloc(d_df3[s].int_vals,       (size_t)d_df3[s].num_int    * cells);
+        alloc(d_df3[s].float_vals,     (size_t)d_df3[s].num_float  * cells);
+        alloc(d_df3[s].string_offsets, (size_t)d_df3[s].num_string * cells);
+        alloc(d_df3[s].cell_start, cells);
+        alloc(d_df3[s].cell_count, cells);
     }
 }
 
@@ -254,68 +293,39 @@ void VCFReconstructorGPU::initDeviceBuffers(const var_columns_df& df1,
 // slot (whose required size depends on the current chunk's ID/REF/ALT/INFO
 // string content and allele count) only when needed, instead of
 // cudaMalloc/cudaFree on every chunk.
-void VCFReconstructorGPU::allocateDevice(const var_columns_df& df1,
-                                          const alt_columns_df& df2,
-                                          int chunk_start,
-                                          int chunk_end,
-                                          int df2_start,
-                                          int slot) {
+void VCFReconstructorGPU::allocateDevice(const HostBuffers& buffers, int slot) {
+    const size_t df2_count = buffers.df2_count;
+    d_df2[slot].num_entries = buffers.df2_count;
 
-    // --- DF1 ID (Variable-length strings) ---
-    size_t id_total_chars = 0;
-    for (int i = chunk_start; i < chunk_end; i++)
-        id_total_chars += df1.id[i].size() + 1;
-    ensureDeviceCapacity(d_df1[slot].id_data, cap_id_data[slot], id_total_chars);
+    // DF1 ID, REF and INFO strings
+    ensureDeviceCapacity(d_df1[slot].id_data,        cap_id_data[slot],        buffers.id_buffer.size());
+    ensureDeviceCapacity(d_df1[slot].ref_data,       cap_ref_data[slot],       buffers.ref_buffer.size());
+    ensureDeviceCapacity(d_df1[slot].in_string_data, cap_in_string_data[slot], buffers.in_string_buffer.size());
 
-    // --- DF1 REF (Variable-length strings) ---
-    size_t ref_total_chars = 0;
-    for (int i = chunk_start; i < chunk_end; i++)
-        ref_total_chars += df1.ref[i].size() + 1;
-    ensureDeviceCapacity(d_df1[slot].ref_data, cap_ref_data[slot], ref_total_chars);
-
-    // --- DF1 INFO Strings ---
-    size_t info_str_total_chars = 0;
-    for (int f = 0; f < d_df1[slot].num_string_fields; f++) {
-        for (int i = chunk_start; i < chunk_end; i++) {
-            info_str_total_chars += df1.in_string[f].i_string[i].size() + 1; // +1 for the '\0' terminator
-        }
-    }
-    ensureDeviceCapacity(d_df1[slot].in_string_data, cap_in_string_data[slot], info_str_total_chars);
-
-    // --- DF2 (Alternative alleles for this chunk) ---
-    int df2_count = 0;
-    size_t alt_total_chars = 0;
-    for (size_t j = df2_start; j < df2.var_id.size() && (int)df2.var_id[j] < chunk_end; j++) {
-        alt_total_chars += df2.alt[j].size() + 1;
-        df2_count++;
-    }
-    d_df2[slot].num_entries = df2_count;
-
-    ensureDeviceCapacity(d_df2[slot].var_id,      cap_df2_var_id[slot],  (size_t)df2_count);
-    ensureDeviceCapacity(d_df2[slot].alt_data,    cap_alt_data[slot],    alt_total_chars);
-    ensureDeviceCapacity(d_df2[slot].alt_offsets, cap_alt_offsets[slot], (size_t)df2_count);
+    // DF2 alleles of the chunk and their INFO-ALT fields
+    ensureDeviceCapacity(d_df2[slot].var_id,      cap_df2_var_id[slot],  df2_count);
+    ensureDeviceCapacity(d_df2[slot].alt_data,    cap_alt_data[slot],    buffers.alt_data_buffer.size());
+    ensureDeviceCapacity(d_df2[slot].alt_offsets, cap_alt_offsets[slot], df2_count);
     ensureDeviceCapacity(d_df2[slot].alt_int,   cap_alt_int[slot],   (size_t)d_df2[slot].num_alt_int_fields   * df2_count);
     ensureDeviceCapacity(d_df2[slot].alt_float, cap_alt_float[slot], (size_t)d_df2[slot].num_alt_float_fields * df2_count);
-
-    // --- DF2 INFO-ALT Strings ---
-    size_t alt_info_str_total_chars = 0;
-    for (int f = 0; f < d_df2[slot].num_alt_string_fields; f++) {
-        for (int i = df2_start; i < df2_start + df2_count; i++) {
-            alt_info_str_total_chars += df2.alt_string[f].i_string[i].size() + 1;
-        }
-    }
-    ensureDeviceCapacity(d_df2[slot].alt_string_data, cap_alt_string_data[slot], alt_info_str_total_chars);
+    ensureDeviceCapacity(d_df2[slot].alt_string_data, cap_alt_string_data[slot], buffers.alt_string_buffer.size());
     ensureDeviceCapacity(d_df2[slot].alt_string_offsets, cap_alt_string_offsets[slot],
                           (size_t)d_df2[slot].num_alt_string_fields * df2_count);
+
+    // DF3 strings and the DF4 rows of the chunk's sample cells
+    DeviceSampleColumns& d3 = d_df3[slot];
+    const size_t df4_count = buffers.df4_count;
+    d3.df4_rows = buffers.df4_count;
+    ensureDeviceCapacity(d3.string_data,        cap_d3_string_data[slot],    buffers.d3_string_buf.size());
+    ensureDeviceCapacity(d3.alt_int_vals,       cap_d4_int[slot],            (size_t)d3.num_alt_int    * df4_count);
+    ensureDeviceCapacity(d3.alt_float_vals,     cap_d4_float[slot],          (size_t)d3.num_alt_float  * df4_count);
+    ensureDeviceCapacity(d3.alt_string_offsets, cap_d4_string_offsets[slot], (size_t)d3.num_alt_string * df4_count);
+    ensureDeviceCapacity(d3.alt_string_data,    cap_d4_string_data[slot],    buffers.d4_string_buf.size());
+    if (d3.gt_mode == 2) ensureDeviceCapacity(d3.alt_gt, cap_d4_gt[slot], df4_count);
 }
 
-void VCFReconstructorGPU::uploadToDevice(const var_columns_df& df1,
-                                          const alt_columns_df& df2,
-                                          const HostBuffers& buffers,
-                                          int slot) {
+void VCFReconstructorGPU::uploadToDevice(const HostBuffers& buffers, int slot) {
     int chunk_size  = buffers.chunk_size;
-    int chunk_start = buffers.chunk_start;
-    int df2_start   = buffers.df2_start;
     int df2_count   = buffers.df2_count;
     cudaStream_t stream = streams[slot];
 
@@ -326,22 +336,21 @@ void VCFReconstructorGPU::uploadToDevice(const var_columns_df& df1,
                          chunk_size * sizeof(unsigned int), cudaMemcpyHostToDevice, stream));
 
     // All transfers below are issued as cudaMemcpyAsync on this slot's stream.
-    // The sources are pinned host memory (HostBuffers uses PinnedAllocator;
-    // the direct df1/df2 arrays are pinned via registerHostInputBuffers()),
-    // so these calls genuinely queue asynchronously and, combined with the
+    // The sources are pinned host memory (HostBuffers uses PinnedAllocator), so
+    // these calls genuinely queue asynchronously and, combined with the
     // pipelined run() loop, can execute concurrently with the other slot's
     // in-flight GPU work.
 
-    // --- DF1 Direct Copies (Fixed-size arrays) ---
-    gpuErrchk(cudaMemcpyAsync(d_df1[slot].var_number, df1.var_number.data() + chunk_start,
+    // --- DF1 fixed-size columns (gathered in prepareHostBuffers()) ---
+    gpuErrchk(cudaMemcpyAsync(d_df1[slot].var_number, buffers.var_number_buf.data(),
                          chunk_size * sizeof(unsigned int), cudaMemcpyHostToDevice, stream));
-    gpuErrchk(cudaMemcpyAsync(d_df1[slot].chrom, df1.chrom.data() + chunk_start,
+    gpuErrchk(cudaMemcpyAsync(d_df1[slot].chrom, buffers.chrom_buf.data(),
                          chunk_size * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
-    gpuErrchk(cudaMemcpyAsync(d_df1[slot].pos, df1.pos.data() + chunk_start,
+    gpuErrchk(cudaMemcpyAsync(d_df1[slot].pos, buffers.pos_buf.data(),
                          chunk_size * sizeof(unsigned int), cudaMemcpyHostToDevice, stream));
-    gpuErrchk(cudaMemcpyAsync(d_df1[slot].qual, df1.qual.data() + chunk_start,
+    gpuErrchk(cudaMemcpyAsync(d_df1[slot].qual, buffers.qual_buf.data(),
                          chunk_size * sizeof(__half), cudaMemcpyHostToDevice, stream));
-    gpuErrchk(cudaMemcpyAsync(d_df1[slot].filter, df1.filter.data() + chunk_start,
+    gpuErrchk(cudaMemcpyAsync(d_df1[slot].filter, buffers.filter_buf.data(),
                          chunk_size * sizeof(char), cudaMemcpyHostToDevice, stream));
 
     // --- DF1 Staging Copies (Variable-length flattened data) ---
@@ -371,7 +380,7 @@ void VCFReconstructorGPU::uploadToDevice(const var_columns_df& df1,
                         d_df1[slot].num_string_fields * chunk_size * sizeof(unsigned int), cudaMemcpyHostToDevice, stream));
 
     // --- DF2 Direct and Staging Copies ---
-    gpuErrchk(cudaMemcpyAsync(d_df2[slot].var_id, df2.var_id.data() + df2_start,
+    gpuErrchk(cudaMemcpyAsync(d_df2[slot].var_id, buffers.df2_var_id_buf.data(),
                          df2_count * sizeof(unsigned int), cudaMemcpyHostToDevice, stream));
 
     gpuErrchk(cudaMemcpyAsync(d_df2[slot].alt_data, buffers.alt_data_buffer.data(),
@@ -397,12 +406,24 @@ void VCFReconstructorGPU::uploadToDevice(const var_columns_df& df1,
     gpuErrchk(cudaMemcpyAsync(d_df2[slot].alt_string_offsets, buffers.alt_string_offsets.data(),
                         d_df2[slot].num_alt_string_fields * df2_count * sizeof(unsigned int), cudaMemcpyHostToDevice, stream));
 
-    // --- DF3 Sample Data Copies ---
-    ensureDeviceCapacity(d_df3[slot].sample_data, cap_sample_data[slot], buffers.sample_buffer.size());
-    gpuErrchk(cudaMemcpyAsync(d_df3[slot].sample_data, buffers.sample_buffer.data(),
-                         buffers.sample_buffer.size() * sizeof(char), cudaMemcpyHostToDevice, stream));
-    gpuErrchk(cudaMemcpyAsync(d_df3[slot].sample_offsets, buffers.sample_offsets.data(),
-                         buffers.sample_offsets.size() * sizeof(unsigned int), cudaMemcpyHostToDevice, stream));
+    // --- DF3/DF4 columns of the sample cells (the kernel builds the cell text) ---
+    auto copy = [stream](auto* dst, const auto& src) {
+        if (!src.empty())
+            gpuErrchk(cudaMemcpyAsync(dst, src.data(), src.size() * sizeof(src[0]), cudaMemcpyHostToDevice, stream));
+    };
+    DeviceSampleColumns& d3 = d_df3[slot];
+    copy(d3.gt_codes,           buffers.gt_buf);
+    copy(d3.int_vals,           buffers.d3_int_buf);
+    copy(d3.float_vals,         buffers.d3_float_buf);
+    copy(d3.string_data,        buffers.d3_string_buf);
+    copy(d3.string_offsets,     buffers.d3_string_offsets);
+    copy(d3.cell_start,         buffers.d4_cell_start);
+    copy(d3.cell_count,         buffers.d4_cell_count);
+    copy(d3.alt_int_vals,       buffers.d4_int_buf);
+    copy(d3.alt_float_vals,     buffers.d4_float_buf);
+    copy(d3.alt_string_data,    buffers.d4_string_buf);
+    copy(d3.alt_string_offsets, buffers.d4_string_offsets);
+    copy(d3.alt_gt,             buffers.d4_gt_buf);
 }
 
 /**
@@ -445,6 +466,160 @@ __global__ void compactKernel(
 }
 
 /**
+ * @brief Writes the text of one sample cell (variant r of the chunk, sample s) at dst.
+ *
+ * Same rules as the CPU version: GT first, then the DF3 integer, float and string fields and the DF4
+ * integer, float and string fields, in the order of the FORMAT string. Fields are separated by ':',
+ * the values of a field by ','; a missing value is '.', and a field whose values are all missing is a
+ * single '.'. Finally the missing fields at the end of the cell are removed (VCF spec): "./.:.:."
+ * becomes "./.". The DF4 fields of a cell without DF4 rows are a single '.', so they are always removed
+ * by that last step. A Number=R field is a DF4 field that starts with the REF value of its DF3 column.
+ *
+ * @return Number of characters written (no terminator).
+ */
+__device__ int write_sample_cell(char* dst, const DeviceSampleColumns& d, int r, int s, int chunk_size){
+    const size_t cells = (size_t)chunk_size * d.num_samples;
+    const size_t cell  = (size_t)r * d.num_samples + s;
+    char* w = dst;
+    bool first_field = true;
+
+    // --- GT ---
+    if (d.gt_mode != 0){
+        first_field = false;
+        int code = -1;
+        if (d.gt_mode == 1) code = (unsigned char)d.gt_codes[cell];
+        else if (d.cell_count[cell] > 0) code = (unsigned char)d.alt_gt[d.cell_start[cell]];
+        if (code >= 0){
+            w += device_strcpy(w, d.gt_strings + d.gt_offsets[code]);
+        } else {    // GT in DF4 and no DF4 row for this sample
+            w[0] = '.'; w[1] = '/'; w[2] = '.';
+            w += 3;
+        }
+    }
+
+    // --- DF3 integer fields (a group of split columns, e.g. AB0 AB1 AB2, is one field) ---
+    for (int g = 0; g < d.num_int_groups; g++){
+        if (!first_field) *w++ = ':';
+        first_field = false;
+        char* start = w;
+        bool any = false;
+        for (int c = d.int_groups[2 * g]; c < d.int_groups[2 * g + 1]; c++){
+            if (c != d.int_groups[2 * g]) *w++ = ',';
+            int v = d.int_vals[c * cells + cell];
+            if (v == MISSING_INT) *w++ = '.';
+            else { w += device_itoa(v, w); any = true; }
+        }
+        if (!any){ w = start; *w++ = '.'; }
+    }
+
+    // --- DF3 float fields ---
+    for (int g = 0; g < d.num_float_groups; g++){
+        if (!first_field) *w++ = ':';
+        first_field = false;
+        char* start = w;
+        bool any = false;
+        for (int c = d.float_groups[2 * g]; c < d.float_groups[2 * g + 1]; c++){
+            if (c != d.float_groups[2 * g]) *w++ = ',';
+            float v = __half2float(d.float_vals[c * cells + cell]);
+            if (isnan(v)) *w++ = '.';
+            else { w += device_ftoa(v, w); any = true; }
+        }
+        if (!any){ w = start; *w++ = '.'; }
+    }
+
+    // --- DF3 string fields ---
+    for (int g = 0; g < d.num_string_groups; g++){
+        if (!first_field) *w++ = ':';
+        first_field = false;
+        char* start = w;
+        bool any = false;
+        for (int c = d.string_groups[2 * g]; c < d.string_groups[2 * g + 1]; c++){
+            if (c != d.string_groups[2 * g]) *w++ = ',';
+            const char* sv = d.string_data + d.string_offsets[c * cells + cell];
+            if (sv[0] == '\0') *w++ = '.';
+            else { w += device_strcpy(w, sv); any = true; }
+        }
+        if (!any){ w = start; *w++ = '.'; }
+    }
+
+    // --- DF4 fields: one value per DF4 row of the cell ---
+    const unsigned int k0 = (d.num_alt_int_groups + d.num_alt_float_groups + d.num_alt_string > 0) ? d.cell_start[cell] : 0;
+    const unsigned int k1 = (d.num_alt_int_groups + d.num_alt_float_groups + d.num_alt_string > 0) ? k0 + d.cell_count[cell] : 0;
+
+    // A Number=R field starts with the REF value from its DF3 column
+    for (int g = 0; g < d.num_alt_int_groups; g++){
+        if (!first_field) *w++ = ':';
+        first_field = false;
+        bool any = false;
+        const int rc = d.alt_int_ref[g];
+        if (rc >= 0){
+            int v = d.int_vals[rc * cells + cell];
+            if (v == MISSING_INT) *w++ = '.';
+            else w += device_itoa(v, w);
+            any = true;
+        }
+        for (unsigned int k = k0; k < k1; k++){
+            for (int c = d.alt_int_groups[2 * g]; c < d.alt_int_groups[2 * g + 1]; c++){
+                if (any) *w++ = ',';
+                int v = d.alt_int_vals[(size_t)c * d.df4_rows + k];
+                if (v == MISSING_INT) *w++ = '.';
+                else w += device_itoa(v, w);
+                any = true;
+            }
+        }
+        if (!any) *w++ = '.';
+    }
+
+    for (int g = 0; g < d.num_alt_float_groups; g++){
+        if (!first_field) *w++ = ':';
+        first_field = false;
+        bool any = false;
+        const int rc = d.alt_float_ref[g];
+        if (rc >= 0){
+            float v = __half2float(d.float_vals[rc * cells + cell]);
+            if (isnan(v)) *w++ = '.';
+            else w += device_ftoa(v, w);
+            any = true;
+        }
+        for (unsigned int k = k0; k < k1; k++){
+            for (int c = d.alt_float_groups[2 * g]; c < d.alt_float_groups[2 * g + 1]; c++){
+                if (any) *w++ = ',';
+                float v = __half2float(d.alt_float_vals[(size_t)c * d.df4_rows + k]);
+                if (isnan(v)) *w++ = '.';
+                else w += device_ftoa(v, w);
+                any = true;
+            }
+        }
+        if (!any) *w++ = '.';
+    }
+
+    for (int c = 0; c < d.num_alt_string; c++){
+        if (!first_field) *w++ = ':';
+        first_field = false;
+        bool any = false;
+        const int rc = d.alt_string_ref[c];
+        if (rc >= 0){
+            const char* sv = d.string_data + d.string_offsets[rc * cells + cell];
+            if (sv[0] == '\0') *w++ = '.';
+            else w += device_strcpy(w, sv);
+            any = true;
+        }
+        for (unsigned int k = k0; k < k1; k++){
+            if (any) *w++ = ',';
+            const char* sv = d.alt_string_data + d.alt_string_offsets[(size_t)c * d.df4_rows + k];
+            if (sv[0] == '\0') *w++ = '.';
+            else w += device_strcpy(w, sv);
+            any = true;
+        }
+        if (!any) *w++ = '.';
+    }
+
+    // Trailing missing fields can be dropped (VCF spec): "./.:.:." is written as "./."
+    while (w - dst >= 2 && w[-2] == ':' && w[-1] == '.') w -= 2;
+    return (int)(w - dst);
+}
+
+/**
  * @brief Main execution kernel that constructs VCF formatted strings per variant.
  * 
  * This kernel performs the core text reconstruction using a grid-stride loop. 
@@ -457,7 +632,7 @@ __global__ void compactKernel(
  * @param maps       Dictionaries for translating codes to strings (Chrom, Filter).
  * @param df1        Device memory view of the core variants DataFrame.
  * @param df2        Device memory view of the alternative alleles DataFrame.
- * @param df3        Device memory view containing pre-packed format/sample data.
+ * @param df3        Device memory view of the chunk's DF3/DF4 sample columns: the cells are built here (write_sample_cell).
  * @param output     The sparse destination buffer for the generated text.
  * @param line_lens  Output array where the thread records the final length of each generated string.
  * @param line_start Where each row starts in output (upper-bound prefix sum from the host).
@@ -482,7 +657,9 @@ __global__ void reconstructKernel(
 
         // --- 1. CHROM ---
         uint16_t chrom_code = df1.chrom[i];
-        pos += device_strcpy(line + pos, maps.chrom_strings + maps.chrom_offsets[chrom_code]);
+        // A code not in chrom_map has offset 0, which points to "." (as on the CPU)
+        unsigned int chrom_off = chrom_code < maps.chrom_count ? maps.chrom_offsets[chrom_code] : 0;
+        pos += device_strcpy(line + pos, maps.chrom_strings + chrom_off);
         line[pos++] = '\t';
 
         // --- 2. POS ---
@@ -507,6 +684,7 @@ __global__ void reconstructKernel(
             first_alt = false;
             pos += device_strcpy(line + pos, df2.alt_data + df2.alt_offsets[j]);
         }
+        if (first_alt) line[pos++] = '.';   // no ALT rows: missing, as on the CPU
         line[pos++] = '\t';
 
         // --- 6. QUAL ---
@@ -536,6 +714,7 @@ __global__ void reconstructKernel(
 
         // Append variant-level Integer fields
         for (int f = 0; f < df1.num_int_fields; f++){
+            if (df1.int_is_r[f]) continue;   // REF part of a Number=R field: written with its DF2 column
             int v = df1.in_int[f * chunk_size + i];
             if (v != MISSING_INT && !(f == df1.tsa_field && v == -1)){  //-1: unknown TSA
                 if(!first_info){
@@ -553,6 +732,7 @@ __global__ void reconstructKernel(
 
         // Append variant-level Float fields
         for (int f = 0; f < df1.num_float_fields; f++){
+            if (df1.float_is_r[f]) continue;
             if (!isnan(__half2float(df1.in_float[f * chunk_size + i]))){
                 if(!first_info){
                     line[pos++] = ';';
@@ -566,6 +746,7 @@ __global__ void reconstructKernel(
 
         // --- Append variant-level String fields ---
         for (int f = 0; f < df1.num_string_fields; f++){
+            if (df1.string_is_r[f]) continue;
             int flat_idx = f * chunk_size + i;
             unsigned int offset = df1.in_string_offsets[flat_idx];
             const char* str_val = df1.in_string_data + offset;
@@ -582,9 +763,11 @@ __global__ void reconstructKernel(
         }
 
         // Append allele-specific Integer fields from DF2 (comma-separated if multi-allelic)
+        // A Number=R field starts with the REF value from its DF1 column
         for (int f = 0; f < df2.num_alt_int_fields; f++){
+            const int rc = df2.alt_int_ref[f];
             // Validate if the group contains any actual data
-            bool any_valid = false;
+            bool any_valid = rc >= 0 && df1.in_int[rc * chunk_size + i] != MISSING_INT;
             for (int j = alt_begin; j < alt_end; j++){
                 if (df2.alt_int[f * df2.num_entries + j] != MISSING_INT){
                     any_valid = true;
@@ -600,6 +783,12 @@ __global__ void reconstructKernel(
             line[pos++] = '=';
 
             bool first_val = true;
+            if (rc >= 0){
+                int v = df1.in_int[rc * chunk_size + i];
+                if (v == MISSING_INT) line[pos++] = '.';
+                else pos += device_itoa(v, line + pos);
+                first_val = false;
+            }
             for (int j = alt_begin; j < alt_end; j++){
                 if (!first_val) line[pos++] = ',';
                 first_val = false;
@@ -614,7 +803,8 @@ __global__ void reconstructKernel(
 
         // Append allele-specific Float fields from DF2
         for (int f = 0; f < df2.num_alt_float_fields; f++){
-            bool any_valid = false;
+            const int rc = df2.alt_float_ref[f];
+            bool any_valid = rc >= 0 && !isnan(__half2float(df1.in_float[rc * chunk_size + i]));
             for (int j = alt_begin; j < alt_end; j++){
                 if (!isnan(__half2float(df2.alt_float[f * df2.num_entries + j]))){
                     any_valid = true;
@@ -630,6 +820,12 @@ __global__ void reconstructKernel(
             line[pos++] = '=';
 
             bool first_val = true;
+            if (rc >= 0){
+                float v = __half2float(df1.in_float[rc * chunk_size + i]);
+                if (isnan(v)) line[pos++] = '.';
+                else pos += device_ftoa(v, line + pos);
+                first_val = false;
+            }
             for (int j = alt_begin; j < alt_end; j++){
                 if (!first_val) line[pos++] = ',';
                 first_val = false;
@@ -644,7 +840,10 @@ __global__ void reconstructKernel(
 
         // --- Append allele-specific String fields from DF2 ---
         for (int f = 0; f < df2.num_alt_string_fields; f++){
-            bool any_valid = false;
+            const int rc = df2.alt_string_ref[f];
+            const char* ref_val = rc >= 0 ? df1.in_string_data + df1.in_string_offsets[rc * chunk_size + i] : nullptr;
+            const bool ref_present = ref_val && ref_val[0] != '\0' && !(ref_val[0] == '.' && ref_val[1] == '\0');
+            bool any_valid = ref_present;
             
             // First pass: check if there is at least one valid data point in the multi-allelic group
             for (int j = alt_begin; j < alt_end; j++){
@@ -664,6 +863,11 @@ __global__ void reconstructKernel(
             line[pos++] = '=';
 
             bool first_val = true;
+            if (rc >= 0){
+                if (ref_present) pos += device_strcpy(line + pos, ref_val);
+                else line[pos++] = '.';
+                first_val = false;
+            }
             for (int j = alt_begin; j < alt_end; j++){
                 if (!first_val) line[pos++] = ',';
                 first_val = false;
@@ -692,9 +896,8 @@ __global__ void reconstructKernel(
 
             for (int s = 0; s < df3.num_samples; s++) {
                 line[pos++] = '\t';
-                int idx = i * df3.num_samples + s;
-                // Copy the pre-packed string for this specific variant-sample combination
-                pos += device_strcpy(line + pos, df3.sample_data + df3.sample_offsets[idx]);
+                // Build the cell of sample s from the DF3/DF4 columns of the chunk
+                pos += write_sample_cell(line + pos, df3, i, s, chunk_size);
             }
         }
 
@@ -723,10 +926,10 @@ static std::vector<VCFReconstructorGPU::GroupInfo> buildGroups(
     std::vector<VCFReconstructorGPU::GroupInfo> out;
     size_t col = 0;
     while (col < fields.size()) {
-        std::string base = stripTrailingDigits(fields[col].name);
+        std::string base = formatBase(fields[col].name, format_numbers);
         size_t end = col;
         while (end < fields.size() &&
-               stripTrailingDigits(fields[end].name) == base) {
+               formatBase(fields[end].name, format_numbers) == base) {
             end++;
         }
         VCFReconstructorGPU::GroupInfo g;
@@ -749,6 +952,19 @@ TimingResult VCFReconstructorGPU::run(const var_columns_df& df1,
          const alt_format_df& df4,
          int num_threads)
 {
+    // Every variant, in file order
+    std::vector<unsigned int> rows(df1.var_number.size());
+    std::iota(rows.begin(), rows.end(), 0u);
+    return run(df1, df2, df3, df4, num_threads, rows);
+}
+
+TimingResult VCFReconstructorGPU::run(const var_columns_df& df1,
+         const alt_columns_df& df2,
+         const sample_columns_df& df3,
+         const alt_format_df& df4,
+         int num_threads,
+         const std::vector<unsigned int>& rows)
+{
     this->num_threads = num_threads < 1 ? 1 : num_threads;
     auto t_setup_start = std::chrono::high_resolution_clock::now();
 
@@ -760,6 +976,7 @@ TimingResult VCFReconstructorGPU::run(const var_columns_df& df1,
 
     df3_int_groups   = buildGroups(df3.samp_int,   format_numbers);
     df3_float_groups = buildGroups(df3.samp_float, format_numbers);
+    df3_string_groups = buildGroups(df3.samp_string, format_numbers);
     df4_int_groups   = buildGroups(df4.samp_int,   format_numbers);
     df4_float_groups = buildGroups(df4.samp_float, format_numbers);
 
@@ -781,15 +998,12 @@ TimingResult VCFReconstructorGPU::run(const var_columns_df& df1,
 
     writer_out = &vcf_file;
     writer_should_stop = false;
+    writer_failed = false;
     writer_thread = std::thread(&VCFReconstructorGPU::writerLoop, this);
 
-    // If anything below throws, stop the writer (it writes to vcf_file, a local of run()) and unpin
-    // df1/df2 before leaving run(); on success both are already done when the guard is destroyed.
+    // If anything below throws, stop the writer before leaving run(): it writes to vcf_file, a local of run()
     struct RunGuard {
         VCFReconstructorGPU* self;
-        const var_columns_df& df1;
-        const alt_columns_df& df2;
-        bool registered = false;
         ~RunGuard() {
             try {
                 if (self->writer_thread.joinable()) {
@@ -800,10 +1014,27 @@ TimingResult VCFReconstructorGPU::run(const var_columns_df& df1,
                     self->cv_job_available.notify_all();
                     self->writer_thread.join();
                 }
-                if (registered) self->unregisterHostInputBuffers(df1, df2);
             } catch (...) {}
         }
-    } guard{this, df1, df2};
+    } guard{this};
+
+    // Number=R fields: the REF column (DF1 / DF3) has the same name as the ALT column (DF2 / DF4).
+    // For each ALT column: the index of its REF column, -1 if not Number=R; for each REF column: 1 if R.
+    auto pair_r = [](const auto& ref_cols, const auto& alt_cols, std::vector<int>& alt_to_ref, std::vector<uint8_t>& ref_is_r) {
+        alt_to_ref.assign(alt_cols.size(), -1);
+        ref_is_r.assign(ref_cols.size(), 0);
+        for (size_t a = 0; a < alt_cols.size(); a++)
+            for (size_t r = 0; r < ref_cols.size(); r++)
+                if (ref_cols[r].name == alt_cols[a].name) { alt_to_ref[a] = (int)r; ref_is_r[r] = 1; break; }
+    };
+    std::vector<int> r_info_int, r_info_float, r_info_string, r_fmt_int, r_fmt_float, r_fmt_string;
+    std::vector<uint8_t> df1_int_r, df1_float_r, df1_string_r, df3_int_r, df3_float_r, df3_string_r;
+    pair_r(df1.in_int,      df2.alt_int,     r_info_int,    df1_int_r);
+    pair_r(df1.in_float,    df2.alt_float,   r_info_float,  df1_float_r);
+    pair_r(df1.in_string,   df2.alt_string,  r_info_string, df1_string_r);
+    pair_r(df3.samp_int,    df4.samp_int,    r_fmt_int,     df3_int_r);
+    pair_r(df3.samp_float,  df4.samp_float,  r_fmt_float,   df3_float_r);
+    pair_r(df3.samp_string, df4.samp_string, r_fmt_string,  df3_string_r);
 
     // Construct the FORMAT string
     gt_in_df3 = !df3.sample_GT.empty();
@@ -818,7 +1049,8 @@ TimingResult VCFReconstructorGPU::run(const var_columns_df& df1,
         // E.g., if we see AD0, AD1, we only append "AD" to the format string once
         std::string prev_base = "";
         for (size_t i = 0; i < df3.samp_int.size(); i++) {
-            std::string base = stripTrailingDigits(df3.samp_int[i].name);
+            if (df3_int_r[i]) continue;   // Number=R: written with its DF4 column
+            std::string base = formatBase(df3.samp_int[i].name, format_numbers);
             if (base != prev_base) {
                 if (!format_str.empty()) format_str += ":";
                 format_str += base;
@@ -829,7 +1061,8 @@ TimingResult VCFReconstructorGPU::run(const var_columns_df& df1,
         // Group DF3 float fields
         prev_base = "";
         for (size_t i = 0; i < df3.samp_float.size(); i++) {
-            std::string base = stripTrailingDigits(df3.samp_float[i].name);
+            if (df3_float_r[i]) continue;   // Number=R: written with its DF4 column
+            std::string base = formatBase(df3.samp_float[i].name, format_numbers);
             if (base != prev_base) {
                 if (!format_str.empty()) format_str += ":";
                 format_str += base;
@@ -837,16 +1070,17 @@ TimingResult VCFReconstructorGPU::run(const var_columns_df& df1,
             }
         }
 
-        // DF3 string fields are usually singular (no grouping needed)
-        for (size_t i = 0; i < df3.samp_string.size(); i++) {
+        // Group DF3 string fields (a String with Number=3 is split into X0, X1, X2)
+        for (const auto& g : df3_string_groups) {
+            if (df3_string_r[g.col_start]) continue;   // Number=R: written with its DF4 column
             if (!format_str.empty()) format_str += ":";
-            format_str += df3.samp_string[i].name;
+            format_str += formatBase(df3.samp_string[g.col_start].name, format_numbers);
         }
 
         // Group DF4 integer fields (per-allele format fields)
         prev_base = "";
         for (size_t i = 0; i < df4.samp_int.size(); i++) {
-            std::string base = stripTrailingDigits(df4.samp_int[i].name);
+            std::string base = formatBase(df4.samp_int[i].name, format_numbers);
             if (base != prev_base) {
                 if (!format_str.empty()) format_str += ":";
                 format_str += base;
@@ -857,7 +1091,7 @@ TimingResult VCFReconstructorGPU::run(const var_columns_df& df1,
         // Group DF4 float fields
         prev_base = "";
         for (size_t i = 0; i < df4.samp_float.size(); i++) {
-            std::string base = stripTrailingDigits(df4.samp_float[i].name);
+            std::string base = formatBase(df4.samp_float[i].name, format_numbers);
             if (base != prev_base) {
                 if (!format_str.empty()) format_str += ":";
                 format_str += base;
@@ -885,6 +1119,98 @@ TimingResult VCFReconstructorGPU::run(const var_columns_df& df1,
             d_df3[s].format_str_len = format_str.size();
             d_df3[s].num_samples    = df3.numSample;
         }
+    }
+
+    // Sample cells: the kernel builds them from the DF3/DF4 columns (see write_sample_cell).
+    // Dataset constants, allocated once and shared by both slots: the text of every GT code and
+    // the groups of columns written as one field. Freed in freeConstants().
+    {
+        auto upload = [](auto*& d_ptr, const auto& host) {
+            if (host.empty()) return;
+            gpuErrchk(cudaMalloc((void**)&d_ptr, host.size() * sizeof(host[0])));
+            gpuErrchk(cudaMemcpy(d_ptr, host.data(), host.size() * sizeof(host[0]), cudaMemcpyHostToDevice));
+        };
+        // Groups as pairs [first, end); the REF columns of Number=R fields are left out (they are written
+        // with their DF4 field)
+        auto flat = [](const std::vector<GroupInfo>& groups, const std::vector<uint8_t>* skip = nullptr) {
+            std::vector<int> pairs;
+            for (const auto& g : groups) {
+                if (skip && (*skip)[g.col_start]) continue;
+                pairs.push_back((int)g.col_start); pairs.push_back((int)g.col_end);
+            }
+            return pairs;
+        };
+        // DF3 column with the REF value of each DF4 group (a Number=R field is a group of one column)
+        auto group_refs = [](const std::vector<GroupInfo>& groups, const std::vector<int>& col_ref) {
+            std::vector<int> refs;
+            for (const auto& g : groups) refs.push_back(g.col_end - g.col_start == 1 ? col_ref[g.col_start] : -1);
+            return refs;
+        };
+        const std::vector<int> int_groups_buf    = flat(df3_int_groups, &df3_int_r);
+        const std::vector<int> float_groups_buf  = flat(df3_float_groups, &df3_float_r);
+        const std::vector<int> string_groups_buf = flat(df3_string_groups, &df3_string_r);
+
+        // GT code (one byte) -> text, as getGTStringFromChar on the host
+        std::vector<char> gt_strings_buf;
+        std::vector<unsigned int> gt_offsets_buf;
+        if (has_gt && df3.numSample > 0) {
+            for (int c = 0; c < 256; c++) {
+                gt_offsets_buf.push_back((unsigned int)gt_strings_buf.size());
+                const std::string gt = df3.getGTStringFromChar(static_cast<char>(c));
+                gt_strings_buf.insert(gt_strings_buf.end(), gt.begin(), gt.end());
+                gt_strings_buf.push_back('\0');
+            }
+        }
+
+        // Uploaded into slot 0 (freeConstants() frees them from there, also after an error), then shared with slot 1
+        DeviceSampleColumns& c = d_df3[0];
+        c.gt_mode = !has_gt ? 0 : (gt_in_df3 ? 1 : 2);
+        c.num_int    = df3.samp_int.size();
+        c.num_float  = df3.samp_float.size();
+        c.num_string = df3.samp_string.size();
+        c.num_alt_int    = df4.samp_int.size();
+        c.num_alt_float  = df4.samp_float.size();
+        c.num_alt_string = df4.samp_string.size();
+        c.num_int_groups       = int_groups_buf.size() / 2;
+        c.num_float_groups     = float_groups_buf.size() / 2;
+        c.num_string_groups    = string_groups_buf.size() / 2;
+        c.num_alt_int_groups   = df4_int_groups.size();
+        c.num_alt_float_groups = df4_float_groups.size();
+        upload(c.gt_strings,       gt_strings_buf);
+        upload(c.gt_offsets,       gt_offsets_buf);
+        upload(c.int_groups,       int_groups_buf);
+        upload(c.float_groups,     float_groups_buf);
+        upload(c.string_groups,    string_groups_buf);
+        upload(c.alt_int_groups,   flat(df4_int_groups));
+        upload(c.alt_float_groups, flat(df4_float_groups));
+        upload(c.alt_int_ref,      group_refs(df4_int_groups, r_fmt_int));
+        upload(c.alt_float_ref,    group_refs(df4_float_groups, r_fmt_float));
+        upload(c.alt_string_ref,   r_fmt_string);
+
+        for (int s = 1; s < 2; s++) {
+            DeviceSampleColumns& d = d_df3[s];
+            d.gt_mode = c.gt_mode;
+            d.gt_strings = c.gt_strings;   d.gt_offsets = c.gt_offsets;
+            d.num_int = c.num_int;         d.num_float = c.num_float;         d.num_string = c.num_string;
+            d.num_alt_int = c.num_alt_int; d.num_alt_float = c.num_alt_float; d.num_alt_string = c.num_alt_string;
+            d.num_int_groups = c.num_int_groups;   d.num_float_groups = c.num_float_groups;
+            d.num_string_groups = c.num_string_groups;
+            d.num_alt_int_groups = c.num_alt_int_groups; d.num_alt_float_groups = c.num_alt_float_groups;
+            d.int_groups = c.int_groups;   d.float_groups = c.float_groups;   d.string_groups = c.string_groups;
+            d.alt_int_groups = c.alt_int_groups; d.alt_float_groups = c.alt_float_groups;
+            d.alt_int_ref = c.alt_int_ref; d.alt_float_ref = c.alt_float_ref; d.alt_string_ref = c.alt_string_ref;
+        }
+
+        // INFO Number=R fields: DF1 flags and DF2 -> DF1 indices, uploaded into slot 0 and shared with slot 1
+        upload(d_df1[0].int_is_r,    df1_int_r);
+        upload(d_df1[0].float_is_r,  df1_float_r);
+        upload(d_df1[0].string_is_r, df1_string_r);
+        upload(d_df2[0].alt_int_ref,    r_info_int);
+        upload(d_df2[0].alt_float_ref,  r_info_float);
+        upload(d_df2[0].alt_string_ref, r_info_string);
+        d_df1[1].int_is_r = d_df1[0].int_is_r; d_df1[1].float_is_r = d_df1[0].float_is_r; d_df1[1].string_is_r = d_df1[0].string_is_r;
+        d_df2[1].alt_int_ref = d_df2[0].alt_int_ref; d_df2[1].alt_float_ref = d_df2[0].alt_float_ref;
+        d_df2[1].alt_string_ref = d_df2[0].alt_string_ref;
     }
 
     // ====== Dataset Constants (Allocated and copied once) ======
@@ -990,9 +1316,10 @@ TimingResult VCFReconstructorGPU::run(const var_columns_df& df1,
         };
 
         // CHROM codes are 16 bit: one offset per code up to the largest one in chrom_map
-        std::vector<char> chrom_strings_buf;
+        // Both tables start with ".": codes not in the map keep offset 0 and are written as ".", as on the CPU
+        std::vector<char> chrom_strings_buf = {'.', '\0'};
         std::vector<unsigned int> chrom_offsets_buf(inv_chrom_map.empty() ? 1 : inv_chrom_map.rbegin()->first + 1, 0);
-        unsigned int offset = 0;
+        unsigned int offset = 2;
         for (const auto& pair : inv_chrom_map) {
             chrom_offsets_buf[pair.first] = offset;
             for (char c : pair.second) chrom_strings_buf.push_back(c);
@@ -1000,9 +1327,9 @@ TimingResult VCFReconstructorGPU::run(const var_columns_df& df1,
             offset += pair.second.size() + 1;
         }
 
-        std::vector<char> filter_strings_buf;
+        std::vector<char> filter_strings_buf = {'.', '\0'};
         std::vector<unsigned int> filter_offsets_buf(256, 0);
-        offset = 0;
+        offset = 2;
         for (const auto& pair : inv_filter_map) {
             int idx = static_cast<unsigned char>(pair.first); // codes >= 128 are negative as char
             filter_offsets_buf[idx] = offset;
@@ -1022,6 +1349,7 @@ TimingResult VCFReconstructorGPU::run(const var_columns_df& df1,
             offset += std::strlen(name) + 1;
         }
         d_maps.tsa_count = (int)tsa_offsets_buf.size();
+        d_maps.chrom_count = (int)chrom_offsets_buf.size();
 
         safe_map_alloc((void**)&d_maps.chrom_strings,  (void**)&d_maps.chrom_offsets,  chrom_strings_buf,  chrom_offsets_buf);
         safe_map_alloc((void**)&d_maps.filter_strings, (void**)&d_maps.filter_offsets, filter_strings_buf, filter_offsets_buf);
@@ -1031,14 +1359,14 @@ TimingResult VCFReconstructorGPU::run(const var_columns_df& df1,
     // Upper bound of the line parts that do not depend on the content; prepareHostBuffers() adds
     // ID/REF/ALT/INFO strings and the sample strings to get each line's bound
     {
-        size_t max_chrom = 0, max_filter = 0, max_tsa = 0;
+        size_t max_chrom = 1, max_filter = 1, max_tsa = 0;   // at least "." for an unknown code
         for (const auto& p : inv_chrom_map)  max_chrom  = std::max(max_chrom,  p.second.size());
         for (const auto& p : inv_filter_map) max_filter = std::max(max_filter, p.second.size());
         for (const char* name : tsa_names)   max_tsa    = std::max(max_tsa,    std::strlen(name));
 
         line_fixed_bound = (max_chrom + 1) + (INT_LEN + 1) + 3   // CHROM, POS, and the ID/REF/ALT tabs
                          + (FLOAT_LEN + 1) + (max_filter + 1)    // QUAL, FILTER
-                         + 1 + 1;                                // '.' for an empty INFO, '\n'
+                         + 1 + 1 + 1;                            // '.' for an empty ALT and INFO, '\n'
         for (const auto& c : df1.in_flag)    line_fixed_bound += c.name.size() + 1;
         for (const auto& c : df1.in_int)     line_fixed_bound += c.name.size() + 2 + (c.name == "TSA" ? max_tsa : INT_LEN);
         for (const auto& c : df1.in_float)   line_fixed_bound += c.name.size() + 2 + FLOAT_LEN;
@@ -1053,7 +1381,7 @@ TimingResult VCFReconstructorGPU::run(const var_columns_df& df1,
                         + df2.alt_float.size()  * (FLOAT_LEN + 1)
                         + df2.alt_string.size() * 2;              // '.' and ','
 
-        // Sample cells (buildSampleStrings): ':' before each field, '.' for an empty one, '\0' at the end
+        // Sample cells (write_sample_cell): ':' before each field, '.' for an empty one, and one byte for the '\t' before the cell
         cell_fixed_bound = (1 + GT_LEN) + 1;
         for (const auto& g : df3_int_groups)   cell_fixed_bound += 1 + (g.col_end - g.col_start) * (INT_LEN + 1);
         for (const auto& g : df3_float_groups) cell_fixed_bound += 1 + (g.col_end - g.col_start) * (FLOAT_LEN + 1);
@@ -1068,10 +1396,6 @@ TimingResult VCFReconstructorGPU::run(const var_columns_df& df1,
 
     // Persistent device buffers: allocated once here instead of every chunk.
     initDeviceBuffers(df1, df2, df3);
-
-    // Pin the DF1/DF2 arrays that get copied to the device every chunk.
-    registerHostInputBuffers(df1, df2);
-    guard.registered = true;
 
     // Explicit streams (not attached to any operation yet, see run() loop).
     gpuErrchk(cudaStreamCreate(&streams[0]));
@@ -1091,32 +1415,24 @@ TimingResult VCFReconstructorGPU::run(const var_columns_df& df1,
 
     auto t_loop_start = std::chrono::high_resolution_clock::now();
 
-    int    df2_start = 0;
     bool   have_pending = false;
     int    pending_slot = -1;
     int    pending_chunk_size = 0;
     double ms_prep_total = 0;
 
-    for (int chunk_start = 0; chunk_start < (int)df1.var_number.size(); chunk_start += CHUNK_SIZE){
-        int chunk_end  = std::min(chunk_start + CHUNK_SIZE, (int)df1.var_number.size());
-        int chunk_size = chunk_end - chunk_start;
-        int slot = (chunk_start / CHUNK_SIZE) % 2;
+    // Chunks are ranges of positions in rows (the selected DF1 rows, sorted)
+    const int total_rows = (int)rows.size();
+    for (int chunk_pos = 0; chunk_pos < total_rows; chunk_pos += CHUNK_SIZE){
+        int chunk_size = std::min(CHUNK_SIZE, total_rows - chunk_pos);
+        int slot = (chunk_pos / CHUNK_SIZE) % 2;
 
-        while(df2_start < (int)df2.var_id.size() &&
-                df2.var_id[df2_start] < df1.var_number[chunk_start]){
-            df2_start++;
-        }
+        // DF2 is sorted by var_id: start at the rows of the chunk's first variant
+        const unsigned int first_var_id = df1.var_number[rows[chunk_pos]];
+        const int df2_start = (int)(std::lower_bound(df2.var_id.begin(), df2.var_id.end(), first_var_id) - df2.var_id.begin());
 
-        // Ensure this slot's variable-length device buffers are big enough
-        // (typically a no-op after the first couple of chunks).
-        nvtxRangePushA("allocate");
-        allocateDevice(df1, df2, chunk_start, chunk_end, df2_start, slot);
-        nvtxRangePop();
-
-        host_buffers[slot].chunk_size  = chunk_size;
-        host_buffers[slot].chunk_start = chunk_start;
-        host_buffers[slot].chunk_end   = chunk_end;
-        host_buffers[slot].df2_start   = df2_start;
+        host_buffers[slot].chunk_size = chunk_size;
+        host_buffers[slot].rows       = rows.data() + chunk_pos;
+        host_buffers[slot].df2_start  = df2_start;
 
         // Host preparation phase: while this CPU work runs, the previous
         // chunk's GPU work (launched at the end of the prior iteration, on
@@ -1127,11 +1443,18 @@ TimingResult VCFReconstructorGPU::run(const var_columns_df& df1,
         auto t1 = std::chrono::high_resolution_clock::now();
         ms_prep_total += std::chrono::duration<double, std::milli>(t1 - t0).count();
         nvtxRangePop();
-        
+
+        // Grow this slot's variable-length device buffers to the prepared chunk
+        // (typically a no-op after the first couple of chunks). The slot's previous
+        // chunk was fully drained by writeChunk(), so reallocating here is safe.
+        nvtxRangePushA("allocate");
+        allocateDevice(host_buffers[slot], slot);
+        nvtxRangePop();
+
         // Upload + launch this chunk on its own stream (both async, return
         // to the host immediately).
         nvtxRangePushA("upload_H2D");
-        uploadToDevice(df1, df2, host_buffers[slot], slot);
+        uploadToDevice(host_buffers[slot], slot);
         nvtxRangePop();
 
         nvtxRangePushA("reconstruct_kernel");
@@ -1178,32 +1501,11 @@ TimingResult VCFReconstructorGPU::run(const var_columns_df& df1,
     // initDeviceBuffers(), grown on demand in allocateDevice()/writeChunk()).
     freeDevice();
 
-    // Undo registerHostInputBuffers() now that the loop is done with df1/df2.
-    unregisterHostInputBuffers(df1, df2);
-    guard.registered = false;
-
     safe_stream_destroy(streams[0]);
     safe_stream_destroy(streams[1]);
 
-    // Final cleanup of global constants. d_df1[0]/d_df1[1] (and the matching
-    // d_df2/d_df3 fields) share the same underlying pointer for these
-    // dataset-constant buffers (allocated once, see the setup blocks above),
-    // so each is freed once via slot 0 and then nulled in slot 1 as well to
-    // avoid a double free.
-    safe_cuda_free(d_df1[0].int_names);         d_df1[1].int_names    = nullptr;
-    safe_cuda_free(d_df1[0].float_names);       d_df1[1].float_names  = nullptr;
-    safe_cuda_free(d_df1[0].flag_names);        d_df1[1].flag_names   = nullptr;
-    safe_cuda_free(d_df2[0].alt_int_names);     d_df2[1].alt_int_names   = nullptr;
-    safe_cuda_free(d_df2[0].alt_float_names);   d_df2[1].alt_float_names = nullptr;
-    safe_cuda_free(d_df1[0].string_names);      d_df1[1].string_names = nullptr;
-    safe_cuda_free(d_df2[0].alt_string_names);  d_df2[1].alt_string_names = nullptr;   
-    safe_cuda_free(d_df3[0].format_str);   d_df3[1].format_str   = nullptr;
-    safe_cuda_free(d_maps.chrom_strings);
-    safe_cuda_free(d_maps.chrom_offsets);
-    safe_cuda_free(d_maps.filter_strings);
-    safe_cuda_free(d_maps.filter_offsets);
-    safe_cuda_free(d_maps.tsa_strings);
-    safe_cuda_free(d_maps.tsa_offsets);
+    // Dataset constants shared by both slots (field names, FORMAT string, maps)
+    freeConstants();
 
     // Signal the writer thread, wait for it to drain the queue, then close file.
     {
@@ -1214,6 +1516,9 @@ TimingResult VCFReconstructorGPU::run(const var_columns_df& df1,
     writer_thread.join();
 
     vcf_file.close();
+    if (writer_failed || !vcf_file)
+        throw std::runtime_error("Error writing output VCF file (disk full?): " + output_vcf_path +
+                                 " - the output VCF is incomplete");
     timing.drain_ms = std::chrono::duration<double, std::milli>(
         std::chrono::high_resolution_clock::now() - t_drain_start).count();
     return timing;
@@ -1327,326 +1632,139 @@ std::map<std::string, std::string> VCFReconstructorGPU::parseFormatNumbers(const
 }
 
 /**
- * @brief Fast integer-to-ASCII conversion (host code).
+ * @brief Gathers the DF3 and DF4 columns of the chunk's sample cells; the kernel builds their text.
  *
- * Drop-in replacement for snprintf(dst, _, "%d", n) within buildSampleStrings,
- * avoiding the format-string parsing overhead that dominates a hot path with
- * millions of calls per chunk. Handles negatives by emitting a leading '-'.
+ * Cell k = r * num_samples + s is sample s of the chunk's variant r. DF3 is dense, so the cells of a
+ * variant are a contiguous block of every DF3 column (rows[r] * num_samples). DF4 is sorted by var_id:
+ * the rows of each selected variant are found with a forward cursor, as for DF2, and grouped by sample
+ * keeping their order (a counting sort), so the kernel finds the rows of a cell as one range.
  *
- * @param n Integer value to convert.
- * @param dst Destination buffer (caller-owned, must have at least 12 bytes).
- * @return Number of bytes written (excluding any terminator; none is added).
+ * It also computes sample_bound[r], an upper bound of the sample part of line r: for each cell the '\t'
+ * before it, GT, a ':' and a '.' for each field, the numbers at their longest text and the strings.
  */
-static inline int fast_itoa(int n, char* dst) {
-    if (n == 0) { dst[0] = '0'; return 1; }
-    char tmp[12];
-    int tmp_len = 0;
-    int dst_pos = 0;
-    if (n < 0) { dst[0] = '-'; n = -n; dst_pos = 1; }
-    while (n > 0) {
-        tmp[tmp_len++] = '0' + n % 10;
-        n /= 10;
-    }
-    for (int j = 0; j < tmp_len; j++) {
-        dst[dst_pos + j] = tmp[tmp_len - j - 1];
-    }
-    return dst_pos + tmp_len;
-}
+void VCFReconstructorGPU::prepareSampleColumns(const var_columns_df& df1,
+                                               const sample_columns_df& df3,
+                                               const alt_format_df& df4,
+                                               HostBuffers& b) {
+    const int chunk_size = b.chunk_size;
+    const unsigned int* rows = b.rows;
+    const int S = df3.numSample;
+    const size_t cells = (size_t)chunk_size * S;
 
-/**
- * @brief Fast float-to-ASCII conversion (host code).
- *
- * Mirrors device_ftoa: handles missing values (NaN) as ".", otherwise
- * prints the integer part, a dot, and exactly 6 fractional digits (zero-padded) in fixed
- * point. Avoids snprintf's "%g" overhead at the cost of slightly different
- * formatting (always 6 fractional digits, no scientific notation).
- *
- * @param f Float value to convert.
- * @param dst Destination buffer (caller-owned, must have at least 24 bytes).
- * @return Number of bytes written.
- */
-static inline int fast_ftoa(float f, char* dst) {
-    if (std::isnan(f)) { dst[0] = '.'; return 1; }
-    // Same as device_ftoa: fixed point with 6 decimals, rounded, like printf("%f")
-    int pos = 0;
-    double v = f;
-    if (v < 0) { dst[pos++] = '-'; v = -v; }
-    long long scaled = (long long)(v * 1000000.0 + 0.5);
-    pos += fast_itoa((int)(scaled / 1000000), dst + pos);
-    dst[pos++] = '.';
-    int frac = (int)(scaled % 1000000);
-    for (int d = 5; d >= 0; d--) { dst[pos + d] = '0' + frac % 10; frac /= 10; }
-    return pos + 6;
-}
-
-/**
- * @brief Pre-processes and flattens complex multi-allelic sample data into a contiguous character buffer.
- *
- * Uses a two-pass OpenMP strategy: Pass 1 writes each sample string into a
- * per-thread scratch buffer while recording its length; Pass 2 computes a
- * global prefix sum and memcpy's each cell to its final position in buffer.
- *
- * @param df1         Core variants DataFrame.
- * @param df2         Alternative alleles DataFrame.
- * @param df3         Sample core DataFrame.
- * @param df4         Intersected sample-allele DataFrame.
- * @param chunk_size  Number of variants in the current block.
- * @param chunk_start Starting index in DF1.
- * @param chunk_end   Ending index in DF1 (exclusive).
- * @param df2_start   Starting index in DF2 corresponding to chunk_start.
- * @param buffer      Output vector that will hold the flattened character data.
- * @param offsets     Output vector that will hold the prefix-summed offsets for the character buffer.
- */
-void VCFReconstructorGPU::buildSampleStrings(const var_columns_df& df1,
-                                             const alt_columns_df& df2,
-                                             const sample_columns_df& df3,
-                                             const alt_format_df& df4,
-                                             int chunk_size,
-                                             int chunk_start,
-                                             int chunk_end,
-                                             int df2_start,
-                                             PinnedCharVec& buffer,
-                                             PinnedUintVec& offsets) {
-    int num_samples = df3.numSample;
-    int total_cells = chunk_size * num_samples;
-    offsets.resize(total_cells);
-
-    // Sequential pre-calculation per variant
-    std::vector<size_t> per_var_num_alts(chunk_size, 0);
-    std::vector<long>   per_var_start_df4(chunk_size, -1);
-    {
-        size_t df2_cursor = (size_t)df2_start;
-        size_t df4_cursor = 0;
-        while (df4_cursor < df4.var_id.size() &&
-               df4.var_id[df4_cursor] < df1.var_number[chunk_start]) df4_cursor++;
-               
-        for (int i = chunk_start; i < chunk_end; i++) {
-            unsigned int current_var_id = df1.var_number[i];
-            
-            while (df2_cursor < df2.var_id.size() &&
-                   df2.var_id[df2_cursor] < current_var_id) df2_cursor++;
-                   
-            size_t num_alts = 0;
-            {
-                size_t j = df2_cursor;
-                while (j < df2.var_id.size() && df2.var_id[j] == current_var_id) { num_alts++; j++; }
-            }
-            per_var_num_alts[i - chunk_start] = num_alts;
-            
-            while (df4_cursor < df4.var_id.size() &&
-                   df4.var_id[df4_cursor] < current_var_id) df4_cursor++;
-                   
-            per_var_start_df4[i - chunk_start] =
-                (df4_cursor < df4.var_id.size() &&
-                 df4.var_id[df4_cursor] == current_var_id) ? (long)df4_cursor : -1;
-        }
+    b.sample_bound.assign(chunk_size, 0);
+    b.d4_rows.clear();
+    b.df4_count = 0;
+    if (S == 0) {
+        for (auto* v : {&b.gt_buf, &b.d3_string_buf, &b.d4_string_buf, &b.d4_gt_buf}) v->clear();
+        b.d3_int_buf.clear(); b.d3_float_buf.clear(); b.d3_string_offsets.clear();
+        b.d4_cell_start.clear(); b.d4_cell_count.clear();
+        b.d4_int_buf.clear(); b.d4_float_buf.clear(); b.d4_string_offsets.clear();
+        return;
     }
 
-    // Parallel Pass 1: Each thread writes to its private scratch buffer
-    std::vector<unsigned int> cell_lens(total_cells, 0);
-    std::vector<std::vector<char>> scratch(num_threads);
-    std::vector<std::vector<unsigned int>> cell_offsets_in_scratch(num_threads);
-    std::vector<std::vector<int>> global_indices(num_threads);
-
-    #pragma omp parallel num_threads(num_threads)
-    {
-        int tid = omp_get_thread_num();
-        int my_var_count = (chunk_size + num_threads - 1) / num_threads;
-        scratch[tid].resize((size_t)my_var_count * num_samples * cell_fixed_bound);     // grown below when strings or DF4 rows need more
-        cell_offsets_in_scratch[tid].reserve(my_var_count * num_samples);
-        global_indices[tid].reserve(my_var_count * num_samples);
-
-        size_t local_pos = 0;
-
-        #pragma omp for schedule(static)
-        for (int i_rel = 0; i_rel < chunk_size; i_rel++) {
-            int i = chunk_start + i_rel;
-            unsigned int current_var_id = df1.var_number[i];
-            size_t num_alts  = per_var_num_alts[i_rel];
-            long   start_df4 = per_var_start_df4[i_rel];
-
-            for (int s = 0; s < num_samples; s++) {
-                size_t df3_idx = (size_t)i * num_samples + s;
-
-                // Make room for this cell's longest possible text before taking a pointer into scratch
-                size_t need = cell_fixed_bound;
-                for (size_t col = 0; col < df3.samp_string.size(); col++) need += df3.samp_string[col].i_string[df3_idx].size();
-                if (start_df4 != -1) {
-                    for (long k = start_df4; k < (long)df4.var_id.size() && df4.var_id[k] == current_var_id; k++) {
-                        if (df4.samp_id[k] != (unsigned short)s) continue;
-                        need += df4_row_bound;
-                        for (size_t col = 0; col < df4.samp_string.size(); col++) need += df4.samp_string[col].i_string[k].size();
-                    }
-                }
-                if (local_pos + need > scratch[tid].size())
-                    scratch[tid].resize(std::max(scratch[tid].size() * 2, local_pos + need));
-
-                char* w  = scratch[tid].data() + local_pos;
-
-                char* w0 = w;
-                bool first_field = true;
-                auto write_sep = [&]() { if (!first_field) *w++ = ':'; first_field = false; };
-
-                // Handle Genotype (GT)
-                if (has_gt) {
-                    bool found = false;
-                    char gt_code = 0;
-                    if (gt_in_df3) {
-                        gt_code = df3.sample_GT[0].GT[df3_idx];
-                        found = true;
-                    } else if (gt_in_df4 && start_df4 != -1) {
-                        long k = start_df4;
-                        while (k < (long)df4.var_id.size() && df4.var_id[k] == current_var_id) {
-                            if (df4.samp_id[k] == (unsigned short)s) { gt_code = df4.sample_GT.GT[k]; found = true; break; }
-                            k++;
-                        }
-                    }
-
-                    write_sep();
-                    const std::string gt = found ? df3.getGTStringFromChar(gt_code) : "./.";
-
-                    memcpy(w, gt.data(), gt.size()); w += gt.size();
-                }
-
-                {
-                    // Process DF3 Integer fields
-                    for (const auto& g : df3_int_groups) {
-                        write_sep();
-                        size_t group_size = g.col_end - g.col_start;
-                        size_t limit = (group_size > 1)
-                            ? std::min(group_size, (g.number_kind == 1) ? num_alts : num_alts + 1) : 1;
-                        bool any = false, first_v = true;
-                        for (size_t cc = g.col_start; cc < g.col_start + limit; cc++) {
-                            int v = df3.samp_int[cc].i_int[df3_idx];
-                            if (v == MISSING_INT) continue;
-                            if (!first_v) *w++ = ','; first_v = false;
-                            w += fast_itoa(v, w);
-                            any = true;
-                        }
-                        if (!any) *w++ = '.';
-                    }
-
-                    // Process DF3 Float fields
-                    for (const auto& g : df3_float_groups) {
-                        write_sep();
-                        size_t group_size = g.col_end - g.col_start;
-                        size_t limit = (group_size > 1)
-                            ? std::min(group_size, (g.number_kind == 1) ? num_alts : num_alts + 1) : 1;
-                        bool any = false, first_v = true;
-                        for (size_t cc = g.col_start; cc < g.col_start + limit; cc++) {
-                            float v = (float)df3.samp_float[cc].i_float[df3_idx];
-                            if (std::isnan(v)) continue;
-                            if (!first_v) *w++ = ','; first_v = false;
-                            w += fast_ftoa(v, w);
-                            any = true;
-                        }
-                        if (!any) *w++ = '.';
-                    }
-
-                    // Process DF3 String fields
-                    for (size_t col = 0; col < df3.samp_string.size(); col++) {
-                        write_sep();
-                        const std::string& s_val = df3.samp_string[col].i_string[df3_idx];
-                        if (s_val.empty()) *w++ = '.';
-                        else { memcpy(w, s_val.data(), s_val.size()); w += s_val.size(); }
-                    }
-
-                    // Process DF4 Allele-specific fields
-                    if (start_df4 != -1) {
-                        for (const auto& g : df4_int_groups) {
-                            write_sep();
-                            bool any = false;
-                            long k = start_df4;
-                            while (k < (long)df4.var_id.size() && df4.var_id[k] == current_var_id) {
-                                if (df4.samp_id[k] == (unsigned short)s) {
-                                    for (size_t cc = g.col_start; cc < g.col_end; cc++) {
-                                        if (any) *w++ = ',';
-                                        int v = df4.samp_int[cc].i_int[k];
-                                        if (v == MISSING_INT) *w++ = '.';
-                                        else w += fast_itoa(v, w);
-                                        any = true;
-                                    }
-                                }
-                                k++;
-                            }
-                            if (!any) *w++ = '.';
-                        }
-
-                        for (const auto& g : df4_float_groups) {
-                            write_sep();
-                            bool any = false;
-                            long k = start_df4;
-                            while (k < (long)df4.var_id.size() && df4.var_id[k] == current_var_id) {
-                                if (df4.samp_id[k] == (unsigned short)s) {
-                                    for (size_t cc = g.col_start; cc < g.col_end; cc++) {
-                                        if (any) *w++ = ',';
-                                        float v = (float)df4.samp_float[cc].i_float[k];
-                                        if (std::isnan(v)) *w++ = '.';
-                                        else w += fast_ftoa(v, w);
-                                        any = true;
-                                    }
-                                }
-                                k++;
-                            }
-                            if (!any) *w++ = '.';
-                        }
-
-                        for (size_t col = 0; col < df4.samp_string.size(); col++) {
-                            write_sep();
-                            bool any = false;
-                            long k = start_df4;
-                            while (k < (long)df4.var_id.size() && df4.var_id[k] == current_var_id) {
-                                if (df4.samp_id[k] == (unsigned short)s) {
-                                    const std::string& s_val = df4.samp_string[col].i_string[k];
-                                    if (any) *w++ = ',';
-                                    if (s_val.empty()) *w++ = '.';
-                                    else { memcpy(w, s_val.data(), s_val.size()); w += s_val.size(); }
-                                    any = true;
-                                }
-                                k++;
-                            }
-                            if (!any) *w++ = '.';
-                        }
-                    }
-                }
-
-                // Trailing missing fields can be dropped (VCF spec): "./.:.:." is written as "./."
-                while(w - w0 >= 2 && w[-2] == ':' && w[-1] == '.') w -= 2;
-
-                *w++ = '\0';
-
-                size_t cell_len = w - w0;
-
-                int global_idx = i_rel * num_samples + s;
-                cell_lens[global_idx] = (unsigned int)cell_len;
-                cell_offsets_in_scratch[tid].push_back((unsigned int)local_pos);
-                global_indices[tid].push_back(global_idx);
-                local_pos += cell_len;
-            }
-        }
-    }
-
-    // Prefix sum to calculate global offsets
-    size_t total_size = 0;
-    for (int k = 0; k < total_cells; k++) {
-        offsets[k] = (unsigned int)total_size;
-        total_size += cell_lens[k];
-    }
-
-    // Parallel Pass 2: Copy from thread-local scratch buffers to the final contiguous buffer
-    buffer.resize(total_size);
+    // --- DF3 GT codes and numeric columns (copies of S contiguous values per variant) ---
+    const size_t n_int = df3.samp_int.size(), n_float = df3.samp_float.size(), n_str = df3.samp_string.size();
+    b.gt_buf.resize(gt_in_df3 ? cells : 0);
+    b.d3_int_buf.resize(n_int * cells);
+    b.d3_float_buf.resize(n_float * cells);
     #pragma omp parallel for schedule(static) num_threads(num_threads)
-    for (int tid = 0; tid < num_threads; tid++) {
-        const auto& src_buf  = scratch[tid];
-        const auto& src_offs = cell_offsets_in_scratch[tid];
-        const auto& gidx     = global_indices[tid];
-        for (size_t k = 0; k < gidx.size(); k++) {
-            int g = gidx[k];
-            unsigned int len = cell_lens[g];
-            memcpy(buffer.data() + offsets[g],
-                   src_buf.data() + src_offs[k],
-                   len);
+    for (int r = 0; r < chunk_size; r++) {
+        const size_t src = (size_t)rows[r] * S, dst = (size_t)r * S;
+        if (gt_in_df3)
+            std::copy_n(df3.sample_GT[0].GT.begin() + src, S, b.gt_buf.begin() + dst);
+        for (size_t c = 0; c < n_int; c++)
+            std::copy_n(df3.samp_int[c].i_int.begin() + src, S, b.d3_int_buf.begin() + c * cells + dst);
+        for (size_t c = 0; c < n_float; c++)
+            std::copy_n(df3.samp_float[c].i_float.begin() + src, S, b.d3_float_buf.begin() + c * cells + dst);
+    }
+
+    // --- DF3 strings, '\0'-terminated, field by field ---
+    b.d3_string_buf.clear();
+    b.d3_string_offsets.resize(n_str * cells);
+    for (size_t c = 0; c < n_str; c++) {
+        for (int r = 0; r < chunk_size; r++) {
+            for (int s = 0; s < S; s++) {
+                const std::string& v = df3.samp_string[c].i_string[(size_t)rows[r] * S + s];
+                if (b.d3_string_buf.size() > UINT_MAX - v.size() - 1)
+                    throw std::runtime_error("VCFReconstructorGPU: the FORMAT strings of a chunk exceed 4 GB, lower CHUNK_SIZE");
+                b.d3_string_offsets[c * cells + (size_t)r * S + s] = (unsigned int)b.d3_string_buf.size();
+                b.d3_string_buf.insert(b.d3_string_buf.end(), v.begin(), v.end());
+                b.d3_string_buf.push_back('\0');
+            }
         }
+    }
+
+    // --- DF4 rows of the chunk, grouped by cell ---
+    b.d4_cell_start.assign(cells, 0);
+    b.d4_cell_count.assign(cells, 0);
+    if (!df4.var_id.empty()) {
+        std::vector<unsigned int> next(S);   // where the next row of each sample goes
+        size_t k = std::lower_bound(df4.var_id.begin(), df4.var_id.end(), df1.var_number[rows[0]]) - df4.var_id.begin();
+        for (int r = 0; r < chunk_size; r++) {
+            const unsigned int var = df1.var_number[rows[r]];
+            while (k < df4.var_id.size() && df4.var_id[k] < var) k++;
+            const size_t first = k;
+            while (k < df4.var_id.size() && df4.var_id[k] == var) k++;
+            if (first == k) continue;
+
+            unsigned int* count = b.d4_cell_count.data() + (size_t)r * S;
+            for (size_t j = first; j < k; j++)
+                if (df4.samp_id[j] < S) count[df4.samp_id[j]]++;
+            unsigned int pos = (unsigned int)b.d4_rows.size();
+            for (int s = 0; s < S; s++) {
+                b.d4_cell_start[(size_t)r * S + s] = pos;
+                next[s] = pos;
+                pos += count[s];
+            }
+            b.d4_rows.resize(pos);
+            for (size_t j = first; j < k; j++)
+                if (df4.samp_id[j] < S) b.d4_rows[next[df4.samp_id[j]]++] = (unsigned int)j;
+        }
+    }
+    const size_t R = b.d4_rows.size();
+    b.df4_count = (int)R;
+
+    // --- DF4 columns of the gathered rows, field by field ---
+    const size_t n4_int = df4.samp_int.size(), n4_float = df4.samp_float.size(), n4_str = df4.samp_string.size();
+    b.d4_int_buf.resize(n4_int * R);
+    b.d4_float_buf.resize(n4_float * R);
+    b.d4_gt_buf.resize(gt_in_df4 ? R : 0);
+    #pragma omp parallel for schedule(static) num_threads(num_threads)
+    for (long long j = 0; j < (long long)R; j++) {
+        const unsigned int row = b.d4_rows[j];
+        for (size_t c = 0; c < n4_int; c++)   b.d4_int_buf[c * R + j]   = df4.samp_int[c].i_int[row];
+        for (size_t c = 0; c < n4_float; c++) b.d4_float_buf[c * R + j] = df4.samp_float[c].i_float[row];
+        if (gt_in_df4) b.d4_gt_buf[j] = df4.sample_GT.GT[row];
+    }
+    b.d4_string_buf.clear();
+    b.d4_string_offsets.resize(n4_str * R);
+    for (size_t c = 0; c < n4_str; c++) {
+        for (size_t j = 0; j < R; j++) {
+            const std::string& v = df4.samp_string[c].i_string[b.d4_rows[j]];
+            if (b.d4_string_buf.size() > UINT_MAX - v.size() - 1)
+                throw std::runtime_error("VCFReconstructorGPU: the FORMAT strings of a chunk exceed 4 GB, lower CHUNK_SIZE");
+            b.d4_string_offsets[c * R + j] = (unsigned int)b.d4_string_buf.size();
+            b.d4_string_buf.insert(b.d4_string_buf.end(), v.begin(), v.end());
+            b.d4_string_buf.push_back('\0');
+        }
+    }
+
+    // --- Upper bound of the sample part of each line ---
+    // cell_fixed_bound includes one byte more than the cell's fixed part: room for the '\t' before it
+    #pragma omp parallel for schedule(static) num_threads(num_threads)
+    for (int r = 0; r < chunk_size; r++) {
+        size_t bound = 0;
+        for (int s = 0; s < S; s++) {
+            const size_t cell = (size_t)r * S + s;
+            bound += cell_fixed_bound;
+            for (size_t c = 0; c < n_str; c++) bound += df3.samp_string[c].i_string[(size_t)rows[r] * S + s].size();
+            const unsigned int k0 = b.d4_cell_start[cell], k1 = k0 + b.d4_cell_count[cell];
+            for (unsigned int k = k0; k < k1; k++) {
+                bound += df4_row_bound;
+                for (size_t c = 0; c < n4_str; c++) bound += df4.samp_string[c].i_string[b.d4_rows[k]].size();
+            }
+        }
+        b.sample_bound[r] = bound;
     }
 }
 
@@ -1655,21 +1773,35 @@ void VCFReconstructorGPU::prepareHostBuffers(const var_columns_df& df1,
                                               const sample_columns_df& df3,
                                               const alt_format_df& df4,
                                               HostBuffers& buffers) {
-    int chunk_size  = buffers.chunk_size;
-    int chunk_start = buffers.chunk_start;
-    int chunk_end   = buffers.chunk_end;
-    int df2_start   = buffers.df2_start;
+    const int chunk_size = buffers.chunk_size;
+    const unsigned int* rows = buffers.rows; // DF1 rows of the chunk, sorted, not necessarily contiguous
+
+    // --- DF1 fixed-size columns, gathered for the selected rows ---
+    buffers.var_number_buf.resize(chunk_size);
+    buffers.chrom_buf.resize(chunk_size);
+    buffers.pos_buf.resize(chunk_size);
+    buffers.qual_buf.resize(chunk_size);
+    buffers.filter_buf.resize(chunk_size);
+    for (int r = 0; r < chunk_size; r++) {
+        const unsigned int i = rows[r];
+        buffers.var_number_buf[r] = df1.var_number[i];
+        buffers.chrom_buf[r]      = df1.chrom[i];
+        buffers.pos_buf[r]        = df1.pos[i];
+        buffers.qual_buf[r]       = df1.qual[i];
+        buffers.filter_buf[r]     = df1.filter[i];
+    }
 
     // --- Prepare DF1 ID buffer ---
     buffers.id_buffer.clear();
     buffers.id_offsets.resize(chunk_size);
     {
         unsigned int offset = 0;
-        for (int i = chunk_start; i < chunk_end; i++) {
-            buffers.id_offsets[i - chunk_start] = offset;
-            for (char c : df1.id[i]) buffers.id_buffer.push_back(c);
+        for (int r = 0; r < chunk_size; r++) {
+            const std::string& id = df1.id[rows[r]];
+            buffers.id_offsets[r] = offset;
+            for (char c : id) buffers.id_buffer.push_back(c);
             buffers.id_buffer.push_back('\0');
-            offset += df1.id[i].size() + 1;
+            offset += id.size() + 1;
         }
     }
 
@@ -1678,151 +1810,124 @@ void VCFReconstructorGPU::prepareHostBuffers(const var_columns_df& df1,
     buffers.ref_offsets.resize(chunk_size);
     {
         unsigned int offset = 0;
-        for (int i = chunk_start; i < chunk_end; i++) {
-            buffers.ref_offsets[i - chunk_start] = offset;
-            for (char c : df1.ref[i]) buffers.ref_buffer.push_back(c);
+        for (int r = 0; r < chunk_size; r++) {
+            const std::string& ref = df1.ref[rows[r]];
+            buffers.ref_offsets[r] = offset;
+            for (char c : ref) buffers.ref_buffer.push_back(c);
             buffers.ref_buffer.push_back('\0');
-            offset += df1.ref[i].size() + 1;
+            offset += ref.size() + 1;
         }
     }
 
-    // --- Prepare DF1 INFO integers ---
-    // Flatten multi-dimensional array into a 1D contiguous block. Field
-    // counts are dataset constants, identical in both slots (see
+    // --- Prepare DF1 INFO integers, floats and flags ---
+    // Field counts are dataset constants, identical in both slots (see
     // initDeviceBuffers()); slot 0 is read here purely as a convenient handle.
     buffers.in_int_buffer.assign(d_df1[0].num_int_fields * chunk_size, 0);
-    for (int f = 0; f < d_df1[0].num_int_fields; f++) {
-        for (int i = chunk_start; i < chunk_end; i++) {
-            buffers.in_int_buffer[f * chunk_size + (i - chunk_start)] = df1.in_int[f].i_int[i];
-        }
-    }
+    for (int f = 0; f < d_df1[0].num_int_fields; f++)
+        for (int r = 0; r < chunk_size; r++)
+            buffers.in_int_buffer[f * chunk_size + r] = df1.in_int[f].i_int[rows[r]];
 
-    // --- Prepare DF1 INFO floats ---
     buffers.in_float_buffer.assign(d_df1[0].num_float_fields * chunk_size, __half(0));
-    for (int f = 0; f < d_df1[0].num_float_fields; f++) {
-        for (int i = chunk_start; i < chunk_end; i++) {
-            buffers.in_float_buffer[f * chunk_size + (i - chunk_start)] = df1.in_float[f].i_float[i];
-        }
-    }
+    for (int f = 0; f < d_df1[0].num_float_fields; f++)
+        for (int r = 0; r < chunk_size; r++)
+            buffers.in_float_buffer[f * chunk_size + r] = df1.in_float[f].i_float[rows[r]];
 
-    // --- Prepare DF1 INFO flags ---
     buffers.in_flag_buffer.assign(d_df1[0].num_flag_fields * chunk_size, 0);
-    for (int f = 0; f < d_df1[0].num_flag_fields; f++) {
-        for (int i = chunk_start; i < chunk_end; i++) {
-            buffers.in_flag_buffer[f * chunk_size + (i - chunk_start)] = df1.in_flag[f].i_flag[i];
-        }
-    }
+    for (int f = 0; f < d_df1[0].num_flag_fields; f++)
+        for (int r = 0; r < chunk_size; r++)
+            buffers.in_flag_buffer[f * chunk_size + r] = df1.in_flag[f].i_flag[rows[r]];
 
     // --- Prepare DF1 INFO Strings ---
     buffers.in_string_buffer.clear();
     buffers.in_string_offsets.assign(d_df1[0].num_string_fields * chunk_size, 0);
     unsigned int current_offset = 0;
-
     for (int f = 0; f < d_df1[0].num_string_fields; f++) {
-        for (int i = chunk_start; i < chunk_end; i++) {
-            int flat_idx = f * chunk_size + (i - chunk_start);
-            buffers.in_string_offsets[flat_idx] = current_offset;
-            
-            const std::string& val = df1.in_string[f].i_string[i];
+        for (int r = 0; r < chunk_size; r++) {
+            buffers.in_string_offsets[f * chunk_size + r] = current_offset;
+            const std::string& val = df1.in_string[f].i_string[rows[r]];
             for (char c : val) buffers.in_string_buffer.push_back(c);
             buffers.in_string_buffer.push_back('\0'); // C-style string terminator
-            
             current_offset += val.size() + 1;
         }
     }
 
-    // --- Prepare DF2 counts ---
-    int df2_count = 0;
-    for (size_t j = df2_start; j < df2.var_id.size() && (int)df2.var_id[j] < chunk_end; j++) df2_count++;
+    // --- DF2: the allele rows of each selected variant ---
+    // DF2 is sorted by var_id and df2_start is the first row of the chunk's first variant:
+    // the rows of the variants left out of the selection are skipped.
+    buffers.df2_rows.clear();
+    buffers.alt_start_buf.assign(chunk_size, 0);
+    buffers.alt_count_buf.assign(chunk_size, 0);
+    {
+        size_t j = (size_t)buffers.df2_start;
+        for (int r = 0; r < chunk_size; r++) {
+            const unsigned int var_num = df1.var_number[rows[r]];
+            while (j < df2.var_id.size() && df2.var_id[j] < var_num) j++;
+            buffers.alt_start_buf[r] = (unsigned int)buffers.df2_rows.size();
+            while (j < df2.var_id.size() && df2.var_id[j] == var_num) buffers.df2_rows.push_back((unsigned int)j++);
+            buffers.alt_count_buf[r] = (unsigned int)buffers.df2_rows.size() - buffers.alt_start_buf[r];
+        }
+    }
+    const int df2_count = (int)buffers.df2_rows.size();
     buffers.df2_count = df2_count;
 
-    // --- Prepare DF2 ALT strings ---
+    // --- Prepare DF2 var_id and ALT strings ---
+    buffers.df2_var_id_buf.resize(df2_count);
     buffers.alt_data_buffer.clear();
     buffers.alt_data_offsets.resize(df2_count);
     {
         unsigned int offset = 0;
-        for (int i = df2_start; i < df2_start + df2_count; i++) {
-            buffers.alt_data_offsets[i - df2_start] = offset;
-            for (char c : df2.alt[i]) buffers.alt_data_buffer.push_back(c);
+        for (int a = 0; a < df2_count; a++) {
+            const unsigned int k = buffers.df2_rows[a];
+            buffers.df2_var_id_buf[a]   = df2.var_id[k];
+            buffers.alt_data_offsets[a] = offset;
+            for (char c : df2.alt[k]) buffers.alt_data_buffer.push_back(c);
             buffers.alt_data_buffer.push_back('\0');
-            offset += df2.alt[i].size() + 1;
-        }
-    }
-
-    // --- Setup alt_start and alt_count mapping arrays ---
-    buffers.alt_start_buf.assign(chunk_size, 0);
-    buffers.alt_count_buf.assign(chunk_size, 0);
-    {
-        int j = df2_start;
-        for (int i = 0; i < chunk_size; i++) {
-            unsigned int var_num = df1.var_number[chunk_start + i];
-            buffers.alt_start_buf[i] = j - df2_start;
-            while (j < df2_start + df2_count && df2.var_id[j] == var_num) j++;
-            buffers.alt_count_buf[i] = (j - df2_start) - buffers.alt_start_buf[i];
+            offset += df2.alt[k].size() + 1;
         }
     }
 
     // --- Prepare DF2 ALT INFO fields ---
-    // Field counts are dataset constants, identical in both slots; slot 0 is
-    // read here purely as a convenient handle.
     buffers.alt_int_buffer.assign(d_df2[0].num_alt_int_fields * df2_count, 0);
-    for (int f = 0; f < d_df2[0].num_alt_int_fields; f++) {
-        for (int i = df2_start; i < df2_start + df2_count; i++) {
-            buffers.alt_int_buffer[f * df2_count + (i - df2_start)] = df2.alt_int[f].i_int[i];
-        }
-    }
+    for (int f = 0; f < d_df2[0].num_alt_int_fields; f++)
+        for (int a = 0; a < df2_count; a++)
+            buffers.alt_int_buffer[f * df2_count + a] = df2.alt_int[f].i_int[buffers.df2_rows[a]];
 
     buffers.alt_float_buffer.assign(d_df2[0].num_alt_float_fields * df2_count, __half(0));
-    for (int f = 0; f < d_df2[0].num_alt_float_fields; f++) {
-        for (int i = df2_start; i < df2_start + df2_count; i++) {
-            buffers.alt_float_buffer[f * df2_count + (i - df2_start)] = df2.alt_float[f].i_float[i];
-        }
-    }
+    for (int f = 0; f < d_df2[0].num_alt_float_fields; f++)
+        for (int a = 0; a < df2_count; a++)
+            buffers.alt_float_buffer[f * df2_count + a] = df2.alt_float[f].i_float[buffers.df2_rows[a]];
 
     // --- Prepare DF2 INFO-ALT Strings ---
     buffers.alt_string_buffer.clear();
     buffers.alt_string_offsets.assign(d_df2[0].num_alt_string_fields * df2_count, 0);
     current_offset = 0;
-
     for (int f = 0; f < d_df2[0].num_alt_string_fields; f++) {
-        for (int i = df2_start; i < df2_start + df2_count; i++) {
-            int flat_idx = f * df2_count + (i - df2_start);
-            buffers.alt_string_offsets[flat_idx] = current_offset;
-            
-            const std::string& val = df2.alt_string[f].i_string[i];
+        for (int a = 0; a < df2_count; a++) {
+            buffers.alt_string_offsets[f * df2_count + a] = current_offset;
+            const std::string& val = df2.alt_string[f].i_string[buffers.df2_rows[a]];
             for (char c : val) buffers.alt_string_buffer.push_back(c);
             buffers.alt_string_buffer.push_back('\0');
-            
             current_offset += val.size() + 1;
         }
     }
 
-    // --- Package complex sample strings (delegates to buildSampleStrings) ---
-    buildSampleStrings(df1, df2, df3, df4,
-                       chunk_size, chunk_start, chunk_end, df2_start,
-                       buffers.sample_buffer, buffers.sample_offsets);
-                    
+    // --- Sample cells: their DF3/DF4 columns, gathered for the kernel, and their upper bounds ---
+    prepareSampleColumns(df1, df3, df4, buffers);
+
     // --- Upper bound of each output line -> where it starts in d_output ---
-    // Each sample cell's '\0' leaves room for the '\t' before it in the line.
     buffers.line_start.resize(chunk_size + 1);
     {
-        const int num_samples = df3.numSample;
         unsigned long long total = 0;
         for (int r = 0; r < chunk_size; r++) {
-            int i = chunk_start + r;
+            const unsigned int i = rows[r];
             unsigned long long len = line_fixed_bound + df1.id[i].size() + df1.ref[i].size();
             for (int f = 0; f < d_df1[0].num_string_fields; f++) len += df1.in_string[f].i_string[i].size();
             for (unsigned int a = 0; a < buffers.alt_count_buf[r]; a++) {
-                int k = df2_start + buffers.alt_start_buf[r] + a;
+                const unsigned int k = buffers.df2_rows[buffers.alt_start_buf[r] + a];
                 len += alt_fixed_bound + df2.alt[k].size();
                 for (int f = 0; f < d_df2[0].num_alt_string_fields; f++) len += df2.alt_string[f].i_string[k].size();
             }
-            if (num_samples > 0) {
-                size_t first = buffers.sample_offsets[(size_t)r * num_samples];
-                size_t next  = (r + 1 < chunk_size) ? buffers.sample_offsets[(size_t)(r + 1) * num_samples]
-                                                    : buffers.sample_buffer.size();
-                len += next - first;
-            }
+            len += buffers.sample_bound[r];
             buffers.line_start[r] = (unsigned int)total;
             total += len;
         }
@@ -1879,11 +1984,13 @@ void VCFReconstructorGPU::writerLoop() {
         nvtxRangePushA("Async Disk Write");
         writer_out->write(h_compacted_pool[job.buffer_idx], job.total_bytes);
         nvtxRangePop();
+        const bool failed = !*writer_out; // e.g. disk full: ofstream does not throw
 
         // Mark the slot as free and notify whoever is waiting on it.
         {
             std::lock_guard<std::mutex> lock(write_mutex);
             write_buffer_busy[job.buffer_idx] = false;
+            if (failed) writer_failed = true;
         }
         cv_buffer_free.notify_all();
     }

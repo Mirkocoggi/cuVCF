@@ -14,8 +14,8 @@
  */
 
 #include "Kernels.h"
-#include "CUDAUtils.cuh"
 #include "Utils.h"
+#include "CUDAUtils.cuh"
 #include "DataStructures.h"
 #include "DataFrames.h"
 
@@ -183,7 +183,16 @@ __device__ void get_vcf_line(const KernelParams* params, char* my_mem, int currB
             value[0] = '\0';
         }
 
-        int type = getValueFromKeyMap1(key);
+        int type = getValueFromKeyMap1(key, false);
+
+        if (type == INT_R || type == FLOAT_R) {
+            // Number=R: only the REF value (the first one) goes to the DF1 column; the host stores the
+            // ALT values in DF2. A String Number=R is all on the host.
+            int c = 0;
+            while (c < MAX_TOKEN_LEN - 1 && value[c] != '\0' && value[c] != ',') ++c;
+            value[c] = '\0';
+            type = (type == INT_R) ? INT : FLOAT;
+        }
 
         if (type == INT) {
             // Process INT type
@@ -281,7 +290,7 @@ __device__ void get_vcf_line(const KernelParams* params, char* my_mem, int currB
                             }
                             find_type = true;
 
-                        } else if (getValueFromKeyMap1(&tmp_values[MAX_TOKEN_LEN*j]) == INT_FORMAT) {
+                        } else if (getValueFromKeyMap1(&tmp_values[MAX_TOKEN_LEN*j], true) == INT_FORMAT) {
                             // Process INT format
                             params->samp_var_id[thID * params->numSample + samp] = thID;
                             params->samp_id[thID * params->numSample + samp] = samp;
@@ -302,7 +311,7 @@ __device__ void get_vcf_line(const KernelParams* params, char* my_mem, int currB
                                 el++;
                             }
                             find_type = true;
-                        } else if (getValueFromKeyMap1(&tmp_values[MAX_TOKEN_LEN*j]) == FLOAT_FORMAT) {
+                        } else if (getValueFromKeyMap1(&tmp_values[MAX_TOKEN_LEN*j], true) == FLOAT_FORMAT) {
                             // Process FLOAT format
                             params->samp_var_id[thID * params->numSample + samp] = thID;
                             params->samp_id[thID * params->numSample + samp] = samp;
@@ -322,12 +331,38 @@ __device__ void get_vcf_line(const KernelParams* params, char* my_mem, int currB
                                 el++;
                             }
                             find_type = true;
-                        } else if (getValueFromKeyMap1(&tmp_values[MAX_TOKEN_LEN*j]) == STRING_FORMAT) {
+                        } else if (getValueFromKeyMap1(&tmp_values[MAX_TOKEN_LEN*j], true) == STRING_FORMAT) {
                             // Parsed on the host; the row still gets its ids, as on the CPU
                             params->samp_var_id[thID * params->numSample + samp] = thID;
                             params->samp_id[thID * params->numSample + samp] = samp;
                             find_type = true;
                         } else {
+                            const int code_r = getValueFromKeyMap1(&tmp_values[MAX_TOKEN_LEN*j], true);
+                            if (code_r == INT_FORMAT_R || code_r == FLOAT_FORMAT_R || code_r == STRING_FORMAT_R) {
+                                // Number=R: only the REF value (the first one) goes to the DF3 column; the host
+                                // stores the ALT values in DF4, and both values of a String
+                                params->samp_var_id[thID * params->numSample + samp] = thID;
+                                params->samp_id[thID * params->numSample + samp] = samp;
+                                char* v = &tmp_split[MAX_TOKEN_LEN*j];
+                                int c = 0;
+                                while (c < MAX_TOKEN_LEN - 1 && v[c] != '\0' && v[c] != ',') ++c;
+                                v[c] = '\0';
+                                if (code_r == INT_FORMAT_R) {
+                                    for (int el = 0; el < params->numSampInt; el++) {
+                                        if (cuda_strncmp(&tmp_values[MAX_TOKEN_LEN*j], &(params->samp_int_name[el*MAX_NAME_SIZE]), MAX_TOKEN_LEN) == 0) {   // exact name
+                                            params->samp_int[(el * params->numLines * params->numSample) + (thID * params->numSample) + samp] = safeAtoi(v);
+                                            break;
+                                        }
+                                    }
+                                } else if (code_r == FLOAT_FORMAT_R) {
+                                    for (int el = 0; el < params->numSampFloat; el++) {
+                                        if (cuda_strncmp(&tmp_values[MAX_TOKEN_LEN*j], &(params->samp_float_name[el*MAX_NAME_SIZE]), MAX_TOKEN_LEN) == 0) {   // exact name
+                                            params->samp_float[(el * params->numLines * params->numSample) + (thID * params->numSample) + samp] = safeStof(v);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
                             find_type = true;
                         }
                     }
