@@ -15,6 +15,7 @@
 #include "VCF_parsed.h"
 #include <chrono>
 #include <Imath/half.h>
+#include <algorithm>
 
 // FORMAT columns are named <ID> (Number=1) or <ID>0, <ID>1, ... (Number>1): match the first column
 // of key exactly. A prefix match picked GQX for GQ when GQX was declared first.
@@ -22,22 +23,29 @@ static inline bool format_name_matches(const std::string& name, const std::strin
     return name == key || (name.size() == key.size() + 1 && name.back() == '0' && name.compare(0, key.size(), key) == 0);
 }
 
-// Numeric conversions for VCF values: a missing value ('.') or a malformed token yields 0
-// instead of throwing and aborting the whole parse.
+// Numeric conversions for VCF values: a missing value ('.') or a malformed token yields
+// MISSING_INT / NaN instead of throwing and aborting the whole parse.
 static inline int safe_stoi(const std::string& s){
-    try{ return std::stoi(s); }catch(const std::exception&){ return 0; }
+    try{ return std::stoi(s); }catch(const std::exception&){ return MISSING_INT; }
 }
 static inline float safe_stof(const std::string& s){
-    try{ return std::stof(s); }catch(const std::exception&){ return 0.0f; }
+    try{ return std::stof(s); }catch(const std::exception&){ return MISSING_FLOAT; }
 }
 
-// The Ensembl TSA (variant class) String INFO is stored as an Integer code, like the GPU backend.
+// TSA names, values not in the table get TSA_UNKNOWN
+static const char* const tsa_names[] = {
+    "SNV", "insertion", "deletion", "inversion", "indel",
+    "substitution", "sequence_alteration"
+};
+static constexpr int TSA_UNKNOWN = -1;
+
 static inline int tsa_code(const std::string& v){
-    if(v == "SNV") return 0;
-    if(v == "INS" || v == "insertion") return 1;
-    if(v == "DEL" || v == "deletion") return 2;
-    if(v == "INV" || v == "inversion") return 3;
-    return 4;
+    if(v == "INS") return 1;
+    if(v == "DEL") return 2;
+    if(v == "INV") return 3;
+    for(int c = 0; c < static_cast<int>(sizeof(tsa_names) / sizeof(tsa_names[0])); c++)
+        if(v == tsa_names[c]) return c;
+    return TSA_UNKNOWN;
 }
 
 /**
@@ -61,6 +69,14 @@ const int STRING_FORMAT_ALT = 11;
 const int INT_FORMAT_ALT = 12;
 const int FLOAT_FORMAT_ALT = 13;
 const int FLAG_FORMAT = 17; // was 11, which collided with STRING_FORMAT_ALT
+// Number=R: one value per allele, REF included. The REF value is stored like a Number=1 field (DF1 for
+// INFO, DF3 for FORMAT) and the ALT values like a Number=A field (DF2, DF4), in columns with the same name.
+const int INT_R = 18;
+const int FLOAT_R = 19;
+const int STRING_R = 20;
+const int INT_FORMAT_R = 21;
+const int FLOAT_FORMAT_R = 22;
+const int STRING_FORMAT_R = 23;
 
 /**
  * @class var_columns_df
@@ -78,14 +94,14 @@ public:
     vector<unsigned int> var_number;
     
     /** 
-     * @brief Maps chromosome names to compact char codes
+     * @brief Maps chromosome names to compact 16-bit codes
      * @details Provides efficient storage by mapping chromosome names (e.g., "chr1") 
-     *          to single character codes
+     *          to 16-bit codes
      */
-    std::map<std::string, char> chrom_map;
+    std::map<std::string, uint16_t> chrom_map;
     
     /** @brief Vector storing chromosome codes sequentially */
-    vector<char> chrom;
+    vector<uint16_t> chrom;
     
     /** @brief Vector storing genomic positions */
     vector<unsigned int> pos;
@@ -127,6 +143,15 @@ public:
         return it == info_map1.end() ? -1 : it->second;
     }
 
+    /** @brief Maps FORMAT field names to their type: separate from info_map1, the same ID can be in both */
+    map<string,int> format_map1;
+
+    // Same as info_code, for FORMAT keys
+    int format_code(const string& key) const {
+        auto it = format_map1.find(key);
+        return it == format_map1.end() ? -1 : it->second;
+    }
+
     // Per-thread alternative buffers are pre-sized for ~2 ALTs per line; grow them when a chunk needs more.
     void ensure_alt_capacity(alt_columns_df* tmp_alt, int needed)
     {
@@ -138,10 +163,10 @@ public:
         (*tmp_alt).alt_id.resize(needed, static_cast<char>(0));
 
         for(size_t j = 0; j < (*tmp_alt).alt_int.size(); j++){
-            (*tmp_alt).alt_int[j].i_int.resize(needed, 0);
+            (*tmp_alt).alt_int[j].i_int.resize(needed, MISSING_INT);
         }
         for(size_t j = 0; j < (*tmp_alt).alt_float.size(); j++){
-            (*tmp_alt).alt_float[j].i_float.resize(needed, 0);
+            (*tmp_alt).alt_float[j].i_float.resize(needed, MISSING_FLOAT);
         }
         for(size_t j = 0; j < (*tmp_alt).alt_string.size(); j++){
             (*tmp_alt).alt_string[j].i_string.resize(needed, "\0");
@@ -158,10 +183,10 @@ public:
         (*tmp_alt_format).samp_id.resize(needed, static_cast<unsigned short>(0));
 
         for(size_t j = 0; j < (*tmp_alt_format).samp_int.size(); j++){
-            (*tmp_alt_format).samp_int[j].i_int.resize(needed, 0);
+            (*tmp_alt_format).samp_int[j].i_int.resize(needed, MISSING_INT);
         }
         for(size_t j = 0; j < (*tmp_alt_format).samp_float.size(); j++){
-            (*tmp_alt_format).samp_float[j].i_float.resize(needed, 0);
+            (*tmp_alt_format).samp_float[j].i_float.resize(needed, MISSING_FLOAT);
         }
         for(size_t j = 0; j < (*tmp_alt_format).samp_string.size(); j++){
             (*tmp_alt_format).samp_string[j].i_string.resize(needed, "\0");
@@ -171,6 +196,50 @@ public:
         }
     }
 
+
+    /**
+     * @brief Stores an INFO field with Number=R: the first value (REF) in the DF1 column, the others
+     * (one per ALT) in the DF2 column with the same name. A missing value, or a value that the record
+     * does not have, is MISSING_INT, NaN or "".
+     *
+     * @param code INT_R, FLOAT_R or STRING_R
+     * @param key Field ID (name of both columns)
+     * @param vals The comma separated values ('.' is a single token)
+     * @param i Index of the variant (DF1 row)
+     * @param tmp_alt Per-thread DF2 rows; the rows of this variant start at base
+     * @param base First DF2 row of this variant
+     * @param local_alt Number of ALT alleles of this variant
+     */
+    void store_info_r(int code, const string& key, const vector<string>& vals, long i,
+                      alt_columns_df* tmp_alt, int base, int local_alt)
+    {
+        const string ref = vals.empty() ? "" : vals[0];
+        auto to_half = [](const string& v) -> half {
+            try { return (half)safe_stof(v); } catch (const std::exception&) { return MISSING_FLOAT; }
+        };
+        if(code == INT_R){
+            for(auto& c : in_int) if(c.name == key){ c.i_int[i] = safe_stoi(ref); break; }
+            for(auto& c : (*tmp_alt).alt_int) if(c.name == key){
+                for(int y = 0; y < local_alt; y++)
+                    c.i_int[base + y] = y + 1 < (int)vals.size() ? safe_stoi(vals[y + 1]) : MISSING_INT;
+                break;
+            }
+        }else if(code == FLOAT_R){
+            for(auto& c : in_float) if(c.name == key){ c.i_float[i] = to_half(ref); break; }
+            for(auto& c : (*tmp_alt).alt_float) if(c.name == key){
+                for(int y = 0; y < local_alt; y++)
+                    c.i_float[base + y] = y + 1 < (int)vals.size() ? to_half(vals[y + 1]) : MISSING_FLOAT;
+                break;
+            }
+        }else if(code == STRING_R){
+            for(auto& c : in_string) if(c.name == key){ c.i_string[i] = ref; break; }
+            for(auto& c : (*tmp_alt).alt_string) if(c.name == key){
+                for(int y = 0; y < local_alt; y++)
+                    c.i_string[base + y] = y + 1 < (int)vals.size() ? vals[y + 1] : "";
+                break;
+            }
+        }
+    }
 
     /**
      * @brief Parses a VCF line and populates the variant columns
@@ -209,7 +278,7 @@ public:
                 iter++;
                 // chrom_map is filled before the parallel parse (prebuild_chrom_filter_maps): read only here
                 auto chrom_it = chrom_map.find(tmp);
-                chrom[i] = (chrom_it != chrom_map.end()) ? chrom_it->second : static_cast<char>(0);
+                chrom[i] = (chrom_it != chrom_map.end()) ? chrom_it->second : uint16_t(0);
             }else{
                 tmp += at(iter);
                 iter++;
@@ -358,7 +427,7 @@ public:
                                         try{
                                             in_float[el].i_float[i] = (half)safe_stof(tmp_elems[1]);
                                         }catch (const std::exception& e){
-                                            in_float[el].i_float[i] = 0;
+                                            in_float[el].i_float[i] = MISSING_FLOAT;
                                         }
                                         find_info_elem = true;
                                     } 
@@ -383,7 +452,7 @@ public:
                                     if((*tmp_alt).alt_int[el].name == tmp_elems[0]){
                                         split_on(tmp_split, tmp_elems[1], ',');
                                         for(int y = 0; y<local_alt; y++){
-                                            (*tmp_alt).alt_int[el].i_int[(*tmp_num_alt)+y] = y < (int)tmp_split.size() ? safe_stoi(tmp_split[y]) : 0; // "." has a single token
+                                            (*tmp_alt).alt_int[el].i_int[(*tmp_num_alt)+y] = y < (int)tmp_split.size() ? safe_stoi(tmp_split[y]) : MISSING_INT; // "." has a single token
                                         }
                                         find_info_elem = true;
                                     }
@@ -399,9 +468,9 @@ public:
                                         
                                         for(int y = 0; y<local_alt; y++){
                                             try{
-                                                (*tmp_alt).alt_float[el].i_float[(*tmp_num_alt)+y] = y < (int)tmp_split.size() ? (half)safe_stof(tmp_split[y]) : (half)0.0f; // "." has a single token
+                                                (*tmp_alt).alt_float[el].i_float[(*tmp_num_alt)+y] = y < (int)tmp_split.size() ? (half)safe_stof(tmp_split[y]) : MISSING_FLOAT; // "." has a single token
                                             }catch (const std::exception& e){
-                                                (*tmp_alt).alt_float[el].i_float[(*tmp_num_alt)+y] = 0;
+                                                (*tmp_alt).alt_float[el].i_float[(*tmp_num_alt)+y] = MISSING_FLOAT;
                                             }
                                         }
                                         find_info_elem = true;
@@ -423,6 +492,11 @@ public:
                                     el++;
                                 }
                                 find_info_type = true;                            
+                            }else if(info_code(tmp_elems[0])==INT_R || info_code(tmp_elems[0])==FLOAT_R || info_code(tmp_elems[0])==STRING_R){
+                                // Number=R: the REF value to DF1, the ALT values to DF2
+                                split_on(tmp_split, tmp_elems[1], ',');
+                                store_info_r(info_code(tmp_elems[0]), tmp_elems[0], tmp_split, i, tmp_alt, *tmp_num_alt, local_alt);
+                                find_info_type = true;
                             }else{
                                 find_info_type = true;
                             }
@@ -498,7 +572,7 @@ public:
                 iter++;
                 // chrom_map is filled before the parallel parse (prebuild_chrom_filter_maps): read only here
                 auto chrom_it = chrom_map.find(tmp);
-                chrom[i] = (chrom_it != chrom_map.end()) ? chrom_it->second : static_cast<char>(0);
+                chrom[i] = (chrom_it != chrom_map.end()) ? chrom_it->second : uint16_t(0);
             }else{
                 tmp += at(iter);
                 iter++;
@@ -646,7 +720,7 @@ public:
                                         try{
                                             in_float[el].i_float[i] = (half)safe_stof(tmp_elems[1]);
                                         }catch (const std::exception& e){
-                                            in_float[el].i_float[i] = 0;
+                                            in_float[el].i_float[i] = MISSING_FLOAT;
                                         }
                                         find_info_elem = true;
                                     } 
@@ -671,7 +745,7 @@ public:
                                     if((*tmp_alt).alt_int[el].name == tmp_elems[0]){
                                         split_on(tmp_split, tmp_elems[1], ',');
                                         for(int y = 0; y<local_alt; y++){
-                                            (*tmp_alt).alt_int[el].i_int[(*tmp_num_alt)+y] = y < (int)tmp_split.size() ? safe_stoi(tmp_split[y]) : 0; // "." has a single token
+                                            (*tmp_alt).alt_int[el].i_int[(*tmp_num_alt)+y] = y < (int)tmp_split.size() ? safe_stoi(tmp_split[y]) : MISSING_INT; // "." has a single token
                                         }
                                         find_info_elem = true;
                                     }
@@ -686,9 +760,9 @@ public:
                                         split_on(tmp_split, tmp_elems[1], ',');
                                         for(int y = 0; y<local_alt; y++){
                                             try{
-                                                (*tmp_alt).alt_float[el].i_float[(*tmp_num_alt)+y] = y < (int)tmp_split.size() ? (half)safe_stof(tmp_split[y]) : (half)0.0f; // "." has a single token
+                                                (*tmp_alt).alt_float[el].i_float[(*tmp_num_alt)+y] = y < (int)tmp_split.size() ? (half)safe_stof(tmp_split[y]) : MISSING_FLOAT; // "." has a single token
                                             }catch (const std::exception& e){
-                                                (*tmp_alt).alt_float[el].i_float[(*tmp_num_alt)+y] = 0;
+                                                (*tmp_alt).alt_float[el].i_float[(*tmp_num_alt)+y] = MISSING_FLOAT;
                                             }
                                         }
                                         find_info_elem = true;
@@ -710,6 +784,11 @@ public:
                                     el++;
                                 }
                                 find_info_type = true;   
+                            }else if(info_code(tmp_elems[0])==INT_R || info_code(tmp_elems[0])==FLOAT_R || info_code(tmp_elems[0])==STRING_R){
+                                // Number=R: the REF value to DF1, the ALT values to DF2
+                                split_on(tmp_split, tmp_elems[1], ',');
+                                store_info_r(info_code(tmp_elems[0]), tmp_elems[0], tmp_split, i, tmp_alt, *tmp_num_alt, local_alt);
+                                find_info_type = true;
                             }else{
                                 find_info_type = true;
                             }
@@ -763,6 +842,8 @@ public:
                     find1 = true;
                     iter++;
                     split_on(tmp_split, tmp, ':');
+                    const int samp_base = *tmp_num_alt_format; // first DF4 row of this sample
+                    int samp_rows = 0;                         // DF4 rows it needs: the longest Number=A field
                     vector<string> tmp_sub;
                     for(int j = 0; j < tmp_split.size() && j < tmp_format_split.size(); j++){ // extra values have no FORMAT key
                         bool find_type = false;
@@ -791,10 +872,10 @@ public:
                                         (*tmp_alt_format).alt_id[(*tmp_num_alt_format) + y] = (char)y;
                                         (*tmp_alt_format).sample_GT.GT[(*tmp_num_alt_format) + y] = (*tmp_alt_format).gt_code(tmp_sub[y]);
                                     }
-                                    (*tmp_num_alt_format) = (*tmp_num_alt_format) + local_alt;
+                                    samp_rows = std::max(samp_rows, local_alt);
                                 }
                                 find_type = true;
-                            }else if(info_code(tmp_format_split[j]) == STRING_FORMAT || info_code(tmp_format_split[j] + std::to_string(1)) == STRING_FORMAT){
+                            }else if(format_code(tmp_format_split[j]) == STRING_FORMAT || format_code(tmp_format_split[j] + std::to_string(1)) == STRING_FORMAT){
                                 //String - deterministic
                                 (*sample).var_id[i*(*sample).numSample + samp] = var_number[i];
                                 (*sample).samp_id[i*(*sample).numSample + samp] =  static_cast<unsigned short>(samp);
@@ -821,7 +902,7 @@ public:
                                     el++;
                                 }
                                 find_type = true;
-                            }else if(info_code(tmp_format_split[j]) == INT_FORMAT || info_code(tmp_format_split[j] + std::to_string(1)) == INT_FORMAT){
+                            }else if(format_code(tmp_format_split[j]) == INT_FORMAT || format_code(tmp_format_split[j] + std::to_string(1)) == INT_FORMAT){
                                 //Integer - deterministic
                                 (*sample).var_id[i*(*sample).numSample + samp] = var_number[i];
                                 (*sample).samp_id[i*(*sample).numSample + samp] = samp;
@@ -837,7 +918,7 @@ public:
                                             split_on(tmp_sub, tmp_split[j], ',');
                                             // k, not i: i is the record index. A '.' value has a single token.
                                             for(int k = 0; k<(*sample).samp_int[el].numb; k++){
-                                                (*sample).samp_int[el+k].i_int[i*(*sample).numSample + samp] = k < (int)tmp_sub.size() ? safe_stoi(tmp_sub[k]) : 0;
+                                                (*sample).samp_int[el+k].i_int[i*(*sample).numSample + samp] = k < (int)tmp_sub.size() ? safe_stoi(tmp_sub[k]) : MISSING_INT;
                                             }
                                         }
                                         find_elem = true;
@@ -845,7 +926,7 @@ public:
                                     el++;
                                 }
                                 find_type = true;
-                            }else if(info_code(tmp_format_split[j]) == FLOAT_FORMAT || info_code(tmp_format_split[j] + std::to_string(1)) == FLOAT_FORMAT){
+                            }else if(format_code(tmp_format_split[j]) == FLOAT_FORMAT || format_code(tmp_format_split[j] + std::to_string(1)) == FLOAT_FORMAT){
                                 //Float - deterministic
                                 (*sample).var_id[i*(*sample).numSample + samp] = var_number[i];
                                 (*sample).samp_id[i*(*sample).numSample + samp] = samp;
@@ -857,7 +938,7 @@ public:
                                             try{ //Check if format is 10E-40 to crop to 0
                                                 (*sample).samp_float[el].i_float[i*(*sample).numSample + samp] = (half)safe_stof(tmp_split[j]);
                                             }catch (const std::exception& e){
-                                                (*sample).samp_float[el].i_float[i*(*sample).numSample + samp] = 0;
+                                                (*sample).samp_float[el].i_float[i*(*sample).numSample + samp] = MISSING_FLOAT;
                                             }
                                         }else{
                                             //Float with numb > 1
@@ -865,7 +946,7 @@ public:
                                             split_on(tmp_sub, tmp_split[j], ',');
                                             // k, not i: i is the record index. A '.' value has a single token.
                                             for(int k = 0; k<(*sample).samp_float[el].numb; k++){
-                                                (*sample).samp_float[el+k].i_float[i*(*sample).numSample + samp] = k < (int)tmp_sub.size() ? (half)safe_stof(tmp_sub[k]) : (half)0.0f;
+                                                (*sample).samp_float[el+k].i_float[i*(*sample).numSample + samp] = k < (int)tmp_sub.size() ? (half)safe_stof(tmp_sub[k]) : MISSING_FLOAT;
                                             }
                                         }
                                         find_elem = true;
@@ -873,7 +954,7 @@ public:
                                     el++;
                                 }
                                 find_type = true;
-                            }else if(info_code(tmp_format_split[j]) == STRING_FORMAT_ALT){
+                            }else if(format_code(tmp_format_split[j]) == STRING_FORMAT_ALT){
                                 //String alternatives
                                 split_on(tmp_sub, tmp_split[j], ',');
                                 local_alt = tmp_sub.size();
@@ -890,12 +971,12 @@ public:
                                             (*tmp_alt_format).samp_string[el].i_string[(*tmp_num_alt_format) + y] = tmp_sub[y];
                                         }
                                         find_elem = true;
-                                        (*tmp_num_alt_format) = (*tmp_num_alt_format) + local_alt;
+                                        samp_rows = std::max(samp_rows, local_alt);
                                     }
                                     el++;
                                 }
                                 find_type = true;
-                            }else if(info_code(tmp_format_split[j]) == INT_FORMAT_ALT){
+                            }else if(format_code(tmp_format_split[j]) == INT_FORMAT_ALT){
                                 //Integer alternatives
                                 split_on(tmp_sub, tmp_split[j], ',');
                                 local_alt = tmp_sub.size();
@@ -912,12 +993,12 @@ public:
                                             (*tmp_alt_format).samp_int[el].i_int[(*tmp_num_alt_format) + y] = safe_stoi(tmp_sub[y]);
                                         }
                                         find_elem = true;
-                                        (*tmp_num_alt_format) = (*tmp_num_alt_format) + local_alt;
+                                        samp_rows = std::max(samp_rows, local_alt);
                                     }
                                     el++;
                                 }
                                 find_type = true;
-                            }else if(info_code(tmp_format_split[j]) == FLOAT_FORMAT_ALT){
+                            }else if(format_code(tmp_format_split[j]) == FLOAT_FORMAT_ALT){
                                 //Float alternatives
                                 split_on(tmp_sub, tmp_split[j], ',');
                                 local_alt = tmp_sub.size();
@@ -934,14 +1015,60 @@ public:
                                             try{
                                                 (*tmp_alt_format).samp_float[el].i_float[(*tmp_num_alt_format) + y] = (half)safe_stof(tmp_sub[y]);
                                             }catch (const std::exception& e){
-                                                (*tmp_alt_format).samp_float[el].i_float[(*tmp_num_alt_format) + y] = 0;
+                                                (*tmp_alt_format).samp_float[el].i_float[(*tmp_num_alt_format) + y] = MISSING_FLOAT;
                                             }
                                         }
                                         find_elem = true;
-                                        (*tmp_num_alt_format) = (*tmp_num_alt_format) + local_alt;
+                                        samp_rows = std::max(samp_rows, local_alt);
                                     }
                                     el++;
                                 }
+                                find_type = true;
+                            }else if(format_code(tmp_format_split[j]) == INT_FORMAT_R ||
+                                     format_code(tmp_format_split[j]) == FLOAT_FORMAT_R ||
+                                     format_code(tmp_format_split[j]) == STRING_FORMAT_R){
+                                // Number=R: the first value (REF) to the DF3 column, the others (one per ALT)
+                                // to DF4 rows of the DF4 column with the same name
+                                const int code = format_code(tmp_format_split[j]);
+                                const string& key = tmp_format_split[j];
+                                const size_t cell = i*(*sample).numSample + samp;
+                                (*sample).var_id[cell] = var_number[i];
+                                (*sample).samp_id[cell] = static_cast<unsigned short>(samp);
+                                split_on(tmp_sub, tmp_split[j], ',');
+                                const string& ref = tmp_sub[0];
+                                const int n_alt_values = (int)tmp_sub.size() - 1;   // "." has a single token: no ALT value
+                                if(n_alt_values > 0) ensure_alt_format_capacity(tmp_alt_format, samp_base + n_alt_values);
+                                auto put_rows = [&](auto&& set_value){
+                                    for(int y = 0; y < n_alt_values; y++){
+                                        (*tmp_alt_format).var_id[samp_base + y] = var_number[i];
+                                        (*tmp_alt_format).samp_id[samp_base + y] = samp;
+                                        (*tmp_alt_format).alt_id[samp_base + y] = (char)y;
+                                        set_value(samp_base + y, tmp_sub[y + 1]);
+                                    }
+                                };
+                                if(code == INT_FORMAT_R){
+                                    for(auto& c : (*sample).samp_int) if(c.name == key){ c.i_int[cell] = safe_stoi(ref); break; }
+                                    for(auto& c : (*tmp_alt_format).samp_int) if(c.name == key){
+                                        put_rows([&](int row, const string& v){ c.i_int[row] = safe_stoi(v); });
+                                        break;
+                                    }
+                                }else if(code == FLOAT_FORMAT_R){
+                                    auto to_half = [](const string& v) -> half {
+                                        try { return (half)safe_stof(v); } catch (const std::exception&) { return MISSING_FLOAT; }
+                                    };
+                                    for(auto& c : (*sample).samp_float) if(c.name == key){ c.i_float[cell] = to_half(ref); break; }
+                                    for(auto& c : (*tmp_alt_format).samp_float) if(c.name == key){
+                                        put_rows([&](int row, const string& v){ c.i_float[row] = to_half(v); });
+                                        break;
+                                    }
+                                }else{
+                                    for(auto& c : (*sample).samp_string) if(c.name == key){ c.i_string[cell] = ref; break; }
+                                    for(auto& c : (*tmp_alt_format).samp_string) if(c.name == key){
+                                        put_rows([&](int row, const string& v){ c.i_string[row] = v; });
+                                        break;
+                                    }
+                                }
+                                samp_rows = std::max(samp_rows, n_alt_values);
                                 find_type = true;
                             }else{
                                 // Unsupported or undeclared FORMAT field: skip it (the loop never ended otherwise)
@@ -949,6 +1076,10 @@ public:
                             }
                         }
                     }
+
+                    // The Number=A fields of this sample share the same DF4 rows: advance once, by the longest
+                    (*tmp_num_alt_format) = samp_base + samp_rows;
+
                 }else{
                     tmp += at(iter);
                     iter++;
@@ -965,7 +1096,7 @@ public:
      */
     void print(long num_lines){
         // Reverse lookup of a code in chrom_map / filter_map
-        auto name_of = [](const std::map<std::string, char>& m, char code) -> std::string {
+        auto name_of = [](const auto& m, auto code) -> std::string {
             for (const auto& pair : m) if (pair.second == code) return pair.first;
             return "nan";
         };
