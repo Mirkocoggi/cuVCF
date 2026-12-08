@@ -23,9 +23,10 @@ All ordinary cases run in one process per backend with one parser thread. There 
 | Feature | Case prefix | Contract |
 |---|---|---|
 | Core columns and alternate alleles | `core/` | Values, ordering, IDs and lookup maps; absent QUAL uses -1 |
-| INFO Integer/Float/String | `info/` | Number=1 and A |
+| INFO Integer/Float/String | `info/` | Number=1, A and R |
 | INFO flags | `info/flag_` | Number=0, presence and absence |
-| FORMAT Integer/Float/String | `format/` | Number=1, fixed positive count, A; alone and after GT |
+| FORMAT Integer/Float/String | `format/` | Number=1, fixed positive count, A and R; alone and after GT |
+| Number=R with Number=A | `combinations/R_and_A` | REF and ALT columns of R fields next to A fields in DF2 and DF4 |
 | Diploid GT and samples | `samples/`, `missing/GT_` | Phased/unphased, missing codes, sample order, allele relationships |
 | Missing values | `missing/` | Preserve positions and distinguish missing from zero and valid negative numbers |
 | Original field IDs | `identifiers/` | Scalar digit suffixes, distinct X1/X2, AF/AF2, digit-ending array IDs |
@@ -33,7 +34,9 @@ All ordinary cases run in one process per backend with one parser thread. There 
 | Unsupported-field isolation | `unsupported/` | Ignored fields cannot shift or overwrite supported neighbours |
 | Input handling | `input/` | Header-only, absent file, gzip, final newline |
 
-INFO fixed arrays (>1), Number=R/G/., Character fields, non-diploid/partially missing GT, and nonstandard FORMAT Flag/GT Number=A are outside the supported lossless conversion contract. The implementation contains some nonstandard paths; their existence does not make them valid VCF features. Unsupported-field isolation tests are parse-only and do not assert lossless reconstruction.
+A Number=R field is stored in two columns with the same name: the REF value in DF1 (INFO) or DF3 (FORMAT), the ALT values in DF2 or DF4.
+
+INFO fixed arrays (>1), Number=G/., Character fields, non-diploid/partially missing GT, and nonstandard FORMAT Flag/GT Number=A are outside the supported lossless conversion contract. The implementation contains some nonstandard paths; their existence does not make them valid VCF features. Unsupported-field isolation tests are parse-only and do not assert lossless reconstruction.
 
 Expectations are hand-authored native DF1–DF4 values, independent of the parser. Each test compares every populated data column and row association; missing integers use INT_MIN and missing floats NaN as the intended lossless contract. The old master encodes some missing values differently; tests intentionally expose that limitation. Finite floats are compared after half quantization. QUAL uses -1 for missing, consistent with its nonnegative valid range.
 
